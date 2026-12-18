@@ -31,7 +31,9 @@ func WriteDoorState(path string, st DoorState) error {
 		return err
 	}
 	data = append(data, '\n')
-	return writeAtomic(path, data)
+	// Sync before rename so a status read in the next process sees
+	// this generation, not the previous listening flag.
+	return writeAtomic(path, data, true)
 }
 
 // ReadLiveDoorState returns the daemon's state when that process is

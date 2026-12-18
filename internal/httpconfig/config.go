@@ -343,7 +343,7 @@ func ownedByUser(info os.FileInfo) bool {
 // mode 0600. It does not parse the previous contents, so a broken
 // file can still be turned off.
 func WriteDisabled(path string) error {
-	return writeAtomic(path, []byte("enabled: false\n"))
+	return writeAtomic(path, []byte("enabled: false\n"), false)
 }
 
 // SetEnabled writes enabled and keeps the other settings when the
@@ -384,10 +384,10 @@ func Save(path string, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(path, data)
+	return writeAtomic(path, data, false)
 }
 
-func writeAtomic(path string, data []byte) error {
+func writeAtomic(path string, data []byte, syncFile bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -411,6 +411,12 @@ func writeAtomic(path string, data []byte) error {
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		return err
+	}
+	if syncFile {
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return err
+		}
 	}
 	if err := f.Close(); err != nil {
 		return err

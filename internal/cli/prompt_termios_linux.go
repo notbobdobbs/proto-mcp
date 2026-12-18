@@ -41,5 +41,5 @@ func reopenTTY(fd int) (int, error) {
 	}
 	// Blocking open. VMIN 0 / VTIME makes the read time out. O_NONBLOCK
 	// on this pty makes macOS ignore that timer and still block.
-	return unix.Open(path, unix.O_RDWR|unix.O_NOCTTY, 0)
+	return unix.Open(path, unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 }

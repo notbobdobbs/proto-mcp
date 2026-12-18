@@ -18,6 +18,22 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestReopenTTYIsCloexec(t *testing.T) {
+	_, slave := openPTY(t)
+	fd, err := reopenTTY(int(slave.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(fd) })
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flags&unix.FD_CLOEXEC == 0 {
+		t.Fatal("reopened tty is not O_CLOEXEC")
+	}
+}
+
 func TestPTYRawBurst(t *testing.T) {
 	master, slave := openPTY(t)
 	fd := int(slave.Fd())

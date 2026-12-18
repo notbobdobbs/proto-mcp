@@ -25,6 +25,7 @@ import (
 	gpa "github.com/ProtonMail/go-proton-api"
 	"github.com/ProtonMail/gopenpgp/v2/crypto"
 	"github.com/go-resty/resty/v2"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/just-an-oldsalt/proto-mcp/internal/secret"
 )
@@ -448,9 +449,12 @@ func managerResty(m *gpa.Manager) *resty.Client {
 }
 
 // installRedirectGuard replaces the client's redirect policy. Ordinary
-// requests still follow up to 10 redirects. /auth and any request that
-// already carries a human-verification header do not follow at all, so
-// the token cannot be replayed onto another host.
+// same-origin requests still follow up to 10 redirects. /auth, any
+// request that already carries a human-verification header, and any
+// redirect that changes scheme, host, or port do not follow at all.
+// Go's default client would copy X-Pm-Uid and the session headers onto
+// the next hop; it only strips Authorization and Cookie. Scheme is part
+// of the check so https://host cannot follow to http://host:443.
 func installRedirectGuard(c *resty.Client) {
 	if c == nil || c.GetClient() == nil {
 		return
@@ -462,10 +466,74 @@ func redirectGuard(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
 	}
-	if len(via) > 0 && blockHVRedirect(via[0]) {
+	if len(via) == 0 || via[0] == nil {
+		return nil
+	}
+	if blockHVRedirect(via[0]) || leavesOrigin(req, via[0]) {
 		return http.ErrUseLastResponse
 	}
 	return nil
+}
+
+// leavesOrigin reports a redirect whose next hop is a different origin
+// than the request that started the chain. Origin is scheme, host, and
+// port, so an HTTPS call does not follow onto cleartext HTTP even when
+// the host and explicit port match. A missing URL refuses the redirect.
+func leavesOrigin(next, orig *http.Request) bool {
+	if next == nil || next.URL == nil || orig == nil || orig.URL == nil {
+		return true
+	}
+	a, b := canonicalOrigin(next.URL), canonicalOrigin(orig.URL)
+	if a == "" || b == "" {
+		return true
+	}
+	return a != b
+}
+
+func canonicalOrigin(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	scheme := asciiLower(u.Scheme)
+	// Punycode before any case fold. strings.ToLower maps U+0130 (İ)
+	// to ASCII "i", so maİl-api.proton.me would match mail-api.proton.me
+	// and the redirect would carry X-Pm-Uid to a different host.
+	host, err := httpguts.PunycodeHostPort(u.Hostname())
+	if err != nil || scheme == "" || host == "" || !isASCII(host) {
+		return ""
+	}
+	host = asciiLower(host)
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		default:
+			port = "0"
+		}
+	}
+	return scheme + "\n" + host + "\n" + port
+}
+
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] > 127 {
+			return false
+		}
+	}
+	return true
 }
 
 func blockHVRedirect(orig *http.Request) bool {

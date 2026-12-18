@@ -284,6 +284,9 @@ func runDaemonStatus(ctx context.Context, args []string) error {
 		fmt.Println("\nNot installed. Run: protonmcp daemon install")
 	} else if !loaded {
 		fmt.Println("\nInstalled but not loaded. Run: launchctl bootstrap gui/$UID " + plistPath)
+	} else if pid > 0 && !socketAlive {
+		fmt.Printf("\n%s\n", daemonStartingDetail(pid))
+		fmt.Println("Approve the Touch ID prompt if it is showing. The socket opens after that.")
 	} else if !socketAlive {
 		fmt.Println("\nLoaded but socket isn't responding — check the log:")
 		if d, err := daemonLogDir(); err == nil {
@@ -351,8 +354,8 @@ func uidString() string { return strconv.Itoa(os.Geteuid()) }
 // plist schema. encoding/xml is fine here — the doc is tiny and
 // the field order is fixed by the marshaling rules.
 type launchPlist struct {
-	XMLName xml.Name `xml:"plist"`
-	Version string   `xml:"version,attr"`
+	XMLName xml.Name  `xml:"plist"`
+	Version string    `xml:"version,attr"`
 	Dict    plistDict `xml:"dict"`
 }
 
@@ -447,12 +450,12 @@ func launchctl(args ...string) error {
 // hundreds of ms, sometimes >1s observed live).
 //
 // Strategy:
-//   1. Wait up to 5 seconds for `launchctl print` to report the
-//      label is fully gone (the bootout-completion signal).
-//   2. Retry the bootstrap with backoff (100ms / 250ms / 500ms /
-//      1s / 2s / 3s — ~7s ceiling).
-//   3. Only retry on the EIO signature; non-EIO failures fail
-//      fast so real plist / permission errors surface immediately.
+//  1. Wait up to 5 seconds for `launchctl print` to report the
+//     label is fully gone (the bootout-completion signal).
+//  2. Retry the bootstrap with backoff (100ms / 250ms / 500ms /
+//     1s / 2s / 3s — ~7s ceiling).
+//  3. Only retry on the EIO signature; non-EIO failures fail
+//     fast so real plist / permission errors surface immediately.
 //
 // Successful retries print "succeeded on retry N" so operators
 // know we papered over a race rather than silently hid one.

@@ -218,6 +218,57 @@ func TestSessionCapIdleAndRotate(t *testing.T) {
 	}
 }
 
+func TestDoorStateFlushesBeforeShutdown(t *testing.T) {
+	s, _, _, _ := testService(t)
+	cfg := httpconfig.Default()
+	cfg.Enabled = true
+	cfg.Listen = freeLoopback(t)
+	if err := httpconfig.Save(s.Path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	open := httpconfig.ReadLiveDoorState(httpconfig.DoorStatePath(s.Path))
+	if !open.Listening || open.PID != os.Getpid() {
+		t.Fatalf("status after open = %+v", open)
+	}
+
+	// An accepted request that never finishes makes Shutdown wait out
+	// its timeout. Status has to flip before that wait.
+	conn, err := net.Dial("tcp", s.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.Write([]byte("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	addr := s.Addr()
+
+	cfg.Enabled = false
+	if err := httpconfig.Save(s.Path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	elapsed := time.Since(start)
+	closed := httpconfig.ReadLiveDoorState(httpconfig.DoorStatePath(s.Path))
+	if closed.Listening {
+		t.Fatalf("status after disable = %+v", closed)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("disable reload took %s; status flush waited on shutdown", elapsed)
+	}
+	if _, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
+		t.Fatal("port still accepted connections after disable")
+	}
+}
+
 func TestEnabledToDisabledClosesTheListener(t *testing.T) {
 	s, _, _, _ := testService(t)
 	cfg := httpconfig.Default()

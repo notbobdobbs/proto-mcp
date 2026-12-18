@@ -331,8 +331,7 @@ func acceptLoop(ctx context.Context, l *net.UnixListener, rt *serve.Runtime) err
 			// scenario could theoretically happen (su, etc.).
 			peer, perr := caller.PeerCred(c)
 			if perr != nil {
-				slog.Warn("peer cred lookup failed; refusing connection",
-					"err", perr.Error())
+				notePeerCredFailure(perr)
 				return
 			}
 			if peer.UID != os.Getuid() {
@@ -360,6 +359,17 @@ func acceptLoop(ctx context.Context, l *net.UnixListener, rt *serve.Runtime) err
 		slog.Warn("daemon drain timeout — some connections still open at exit")
 	}
 	return nil
+}
+
+// notePeerCredFailure refuses the connection. An immediate hangup
+// (doctor and `daemon status` dial the socket and close it) is a
+// debug line. A real credential failure stays a warning.
+func notePeerCredFailure(err error) {
+	if caller.PeerGone(err) {
+		slog.Debug("peer disconnected before credentials were read; refusing connection", "err", err.Error())
+		return
+	}
+	slog.Warn("peer cred lookup failed; refusing connection", "err", err.Error())
 }
 
 // stampSocketCaller marks a peer-credential identity as a Unix-socket

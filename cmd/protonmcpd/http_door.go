@@ -57,14 +57,10 @@ func startHTTPDoor(ctx context.Context, rt *serve.Runtime) *httpmcp.Service {
 		svc.Publish()
 	})
 	rt.SetOnReload(func() {
-		if err := svc.Reload(); err != nil {
-			slog.Warn("remote door reload failed", "err", httpmcp.SafeError(err))
-		}
+		warnDoorReload(svc.Reload(), svc.Listening())
 	})
 	svc.Clock.Stamp(time.Now())
-	if err := svc.Reload(); err != nil {
-		slog.Warn("remote door reload failed", "err", httpmcp.SafeError(err))
-	}
+	warnDoorReload(svc.Reload(), svc.Listening())
 	go func() {
 		tick := time.NewTicker(time.Hour)
 		defer tick.Stop()
@@ -79,6 +75,23 @@ func startHTTPDoor(ctx context.Context, rt *serve.Runtime) *httpmcp.Service {
 		}
 	}()
 	return svc
+}
+
+// warnDoorReload logs a failed http.yaml reload. When the listener is
+// gone, the line says the door is closed: a bad file fails closed, and
+// "reload failed" on its own reads like the previous listener is still up.
+func warnDoorReload(err error, listening bool) {
+	if err == nil {
+		return
+	}
+	slog.Warn(remoteDoorReloadMessage(listening), "err", httpmcp.SafeError(err))
+}
+
+func remoteDoorReloadMessage(listening bool) string {
+	if listening {
+		return "remote door reload failed"
+	}
+	return "remote door reload failed; remote door is now closed and disabled"
 }
 
 func appSupportDir() (string, error) {
