@@ -107,6 +107,41 @@ func TestPollSocketReturnsWhenTheSocketOpens(t *testing.T) {
 	}
 }
 
+func TestStartupWaitRereadsPIDAfterThePoll(t *testing.T) {
+	reads := 0
+	pid, up := daemonPIDAfterWait(4242, false, func() bool { return false }, func() int {
+		reads++
+		return 0
+	})
+	if reads != 1 || pid != 0 || up {
+		t.Fatalf("pid=%d up=%v reads=%d", pid, up, reads)
+	}
+	state, detail, _ := daemonLine(true, true, pid, up)
+	if state != stateFail || !strings.Contains(detail, "isn't accepting") {
+		t.Fatalf("exited during poll: state=%v detail=%q", state, detail)
+	}
+	if strings.Contains(detail, "Touch ID") {
+		t.Fatalf("dead process still blamed Touch ID: %q", detail)
+	}
+
+	pid, up = daemonPIDAfterWait(4242, false, func() bool { return false }, func() int { return 4242 })
+	state, detail, _ = daemonLine(true, true, pid, up)
+	if state != stateWarn || !strings.Contains(detail, "4242") {
+		t.Fatalf("still alive: state=%v detail=%q", state, detail)
+	}
+
+	pid, up = daemonPIDAfterWait(0, false, func() bool {
+		t.Fatal("polled a daemon that was already down")
+		return false
+	}, func() int {
+		t.Fatal("reread pid when no wait was needed")
+		return 9
+	})
+	if pid != 0 || up {
+		t.Fatalf("already down: pid=%d up=%v", pid, up)
+	}
+}
+
 func TestStartupWaitOnlyWhileTheProcessIsUp(t *testing.T) {
 	if startupWaitNeeded(0, false) || startupWaitNeeded(9, true) {
 		t.Fatal("wait condition is inverted")

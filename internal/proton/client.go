@@ -25,6 +25,7 @@ import (
 	gpa "github.com/ProtonMail/go-proton-api"
 	"github.com/ProtonMail/gopenpgp/v2/crypto"
 	"github.com/go-resty/resty/v2"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/just-an-oldsalt/proto-mcp/internal/secret"
 )
@@ -493,11 +494,15 @@ func canonicalOrigin(u *url.URL) string {
 	if u == nil {
 		return ""
 	}
-	scheme := strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Hostname())
-	if scheme == "" || host == "" {
+	scheme := asciiLower(u.Scheme)
+	// Punycode before any case fold. strings.ToLower maps U+0130 (İ)
+	// to ASCII "i", so maİl-api.proton.me would match mail-api.proton.me
+	// and the redirect would carry X-Pm-Uid to a different host.
+	host, err := httpguts.PunycodeHostPort(u.Hostname())
+	if err != nil || scheme == "" || host == "" || !isASCII(host) {
 		return ""
 	}
+	host = asciiLower(host)
 	port := u.Port()
 	if port == "" {
 		switch scheme {
@@ -510,6 +515,25 @@ func canonicalOrigin(u *url.URL) string {
 		}
 	}
 	return scheme + "\n" + host + "\n" + port
+}
+
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] > 127 {
+			return false
+		}
+	}
+	return true
 }
 
 func blockHVRedirect(orig *http.Request) bool {

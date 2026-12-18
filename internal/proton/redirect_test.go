@@ -104,6 +104,31 @@ func TestLeavesHostIgnoresDefaultHTTPSPort(t *testing.T) {
 	if !leavesOrigin(downgrade, orig) {
 		t.Fatal("https to http on port 443 was treated as the same origin")
 	}
+	// U+0130 lowercases to ASCII "i" before IDNA, so a raw ToLower
+	// makes this look like mail-api.proton.me.
+	dotted := httptest.NewRequest(http.MethodGet, "https://maİl-api.proton.me/core/v4/users", nil)
+	if !leavesOrigin(dotted, orig) {
+		t.Fatal("dotted capital I host was treated as mail-api.proton.me")
+	}
+	upper := httptest.NewRequest(http.MethodGet, "https://MAIL-API.PROTON.ME/core/v4/users", nil)
+	if leavesOrigin(upper, orig) {
+		t.Fatal("ASCII case difference was treated as a different origin")
+	}
+}
+
+func TestNewManagerRefusesDottedIHostAndAllowsASCIICase(t *testing.T) {
+	m := NewManager(nil)
+	t.Cleanup(m.Close)
+	orig := httptest.NewRequest(http.MethodGet, "https://mail-api.proton.me/core/v4/users", nil)
+	dotted := httptest.NewRequest(http.MethodGet, "https://maİl-api.proton.me/core/v4/users", nil)
+	err := managerResty(m).GetClient().CheckRedirect(dotted, []*http.Request{orig})
+	if !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("dotted I host: %v", err)
+	}
+	upper := httptest.NewRequest(http.MethodGet, "https://MAIL-API.PROTON.ME/core/v4/users", nil)
+	if err := managerResty(m).GetClient().CheckRedirect(upper, []*http.Request{orig}); err != nil {
+		t.Fatalf("ASCII case: %v", err)
+	}
 }
 
 func TestNewManagerRefusesHTTPSToHTTPOnSamePort(t *testing.T) {

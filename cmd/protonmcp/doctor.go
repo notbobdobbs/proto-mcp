@@ -336,11 +336,11 @@ func checkDaemon(r *report) {
 		sockPath, _ = daemonSocketPath()
 		socketUp = socketReachable(sockPath)
 		pid = daemonPID()
-		if startupWaitNeeded(pid, socketUp) {
-			socketUp = pollSocket(daemonStartupWait, daemonStartupTick, time.Sleep, time.Now, func() bool {
+		pid, socketUp = daemonPIDAfterWait(pid, socketUp, func() bool {
+			return pollSocket(daemonStartupWait, daemonStartupTick, time.Sleep, time.Now, func() bool {
 				return socketReachable(sockPath)
 			})
-		}
+		}, daemonPID)
 	}
 	state, detail, fix := daemonLine(installed, loaded, pid, socketUp)
 	if state == stateFail && loaded && !socketUp {
@@ -349,6 +349,25 @@ func checkDaemon(r *report) {
 		}
 	}
 	r.add("daemon", state, detail, fix)
+}
+
+// daemonPIDAfterWait re-reads the pid after a startup poll. The pid
+// taken before the wait is stale if the process exits while doctor is
+// waiting for the socket, and a stale live pid would warn about Touch
+// ID instead of failing.
+func daemonPIDAfterWait(pid int, socketUp bool, wait func() bool, pidNow func() int) (int, bool) {
+	if !startupWaitNeeded(pid, socketUp) {
+		return pid, socketUp
+	}
+	if wait != nil {
+		socketUp = wait()
+	} else {
+		socketUp = false
+	}
+	if pidNow == nil {
+		return 0, socketUp
+	}
+	return pidNow(), socketUp
 }
 
 // startupWaitNeeded is true only while a daemon process is up and the

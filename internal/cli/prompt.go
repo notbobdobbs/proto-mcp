@@ -413,7 +413,8 @@ func readPassword(ctx context.Context, tty *os.File, ctl *ttyCtl) ([]byte, error
 	return readMaskedTTY(ctx, rfd, tty)
 }
 
-// readMaskedTTY reads a secret from a non-blocking tty fd.
+// readMaskedTTY reads a secret from a blocking tty fd. reopenTTY is a
+// blocking open with VTIME; O_NONBLOCK is only the EAGAIN fallback.
 func readMaskedTTY(ctx context.Context, fd int, w io.Writer) ([]byte, error) {
 	k := newKeyState(w)
 	var one [1]byte
