@@ -93,12 +93,28 @@ func TestNewManagerInstallsRedirectGuardAtBuild(t *testing.T) {
 func TestLeavesHostIgnoresDefaultHTTPSPort(t *testing.T) {
 	orig := httptest.NewRequest(http.MethodGet, "https://mail-api.proton.me/core/v4/users", nil)
 	same := httptest.NewRequest(http.MethodGet, "https://mail-api.proton.me:443/core/v4/users/me", nil)
-	if leavesHost(same, orig) {
-		t.Fatal("explicit 443 was treated as a different host")
+	if leavesOrigin(same, orig) {
+		t.Fatal("explicit 443 was treated as a different origin")
 	}
 	other := httptest.NewRequest(http.MethodGet, "https://evil.example/landed", nil)
-	if !leavesHost(other, orig) {
+	if !leavesOrigin(other, orig) {
 		t.Fatal("a different host was allowed")
+	}
+	downgrade := httptest.NewRequest(http.MethodGet, "http://mail-api.proton.me:443/core/v4/users", nil)
+	if !leavesOrigin(downgrade, orig) {
+		t.Fatal("https to http on port 443 was treated as the same origin")
+	}
+}
+
+func TestNewManagerRefusesHTTPSToHTTPOnSamePort(t *testing.T) {
+	m := NewManager(nil)
+	t.Cleanup(m.Close)
+	orig := httptest.NewRequest(http.MethodGet, "https://mail-api.proton.me/core/v4/users", nil)
+	orig.Header.Set("X-Pm-Uid", "uid-must-stay-on-tls")
+	next := httptest.NewRequest(http.MethodGet, "http://mail-api.proton.me:443/core/v4/users", nil)
+	err := managerResty(m).GetClient().CheckRedirect(next, []*http.Request{orig})
+	if !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("scheme downgrade: %v", err)
 	}
 }
 
