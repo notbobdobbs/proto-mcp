@@ -155,6 +155,7 @@ func runSetup(ctx context.Context, args []string) error {
 	}
 
 	fmt.Println("Checking everything…")
+	fmt.Println("If Touch ID is waiting, approve it — the daemon opens its socket after that.")
 	fmt.Println()
 	if err := runDoctor(ctx, doctorArgs(*dbPath)); err != nil {
 		fmt.Fprintln(os.Stderr,

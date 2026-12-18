@@ -229,19 +229,28 @@ func (s *Service) currentFP() (fp [32]byte, ok bool) {
 }
 
 func (s *Service) stopLocked() {
-	if s.httpSrv != nil {
+	srv := s.httpSrv
+	ln := s.ln
+	s.httpSrv = nil
+	s.ln = nil
+	// Close the listener before returning so the status file can say
+	// the door is down without waiting out in-flight requests.
+	// Shutdown's drain otherwise blocks Reload for up to 2s, and
+	// `http status` keeps the previous listening flag for that long.
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if srv == nil {
+		return
+	}
+	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err := s.httpSrv.Shutdown(ctx)
+		err := srv.Shutdown(ctx)
 		cancel()
 		if err != nil {
-			_ = s.httpSrv.Close()
+			_ = srv.Close()
 		}
-		s.httpSrv = nil
-	}
-	if s.ln != nil {
-		_ = s.ln.Close()
-		s.ln = nil
-	}
+	}()
 }
 
 func (s *Service) snapshotLocked() (httpconfig.DoorState, string) {

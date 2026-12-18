@@ -95,4 +95,7 @@ func TestPromptSecretCancelRestoresTerminal(t *testing.T) {
 	if !strings.Contains(got.String(), "next-line") {
 		t.Fatalf("next reader got %q", got.String())
 	}
+	if bytes.Contains(got.Bytes(), []byte{0}) {
+		t.Fatalf("next reader saw a NUL after cancel: %q", got.Bytes())
+	}
 }

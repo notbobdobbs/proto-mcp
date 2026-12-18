@@ -448,9 +448,11 @@ func managerResty(m *gpa.Manager) *resty.Client {
 }
 
 // installRedirectGuard replaces the client's redirect policy. Ordinary
-// requests still follow up to 10 redirects. /auth and any request that
-// already carries a human-verification header do not follow at all, so
-// the token cannot be replayed onto another host.
+// same-host requests still follow up to 10 redirects. /auth, any
+// request that already carries a human-verification header, and any
+// cross-host redirect do not follow at all. Go's default client would
+// copy X-Pm-Uid and the session headers onto the new host; it only
+// strips Authorization and Cookie.
 func installRedirectGuard(c *resty.Client) {
 	if c == nil || c.GetClient() == nil {
 		return
@@ -462,10 +464,49 @@ func redirectGuard(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
 	}
-	if len(via) > 0 && blockHVRedirect(via[0]) {
+	if len(via) == 0 || via[0] == nil {
+		return nil
+	}
+	if blockHVRedirect(via[0]) || leavesHost(req, via[0]) {
 		return http.ErrUseLastResponse
 	}
 	return nil
+}
+
+// leavesHost reports a redirect whose next hop is a different host
+// than the request that started the chain (the configured Proton API
+// host). A missing URL refuses the redirect.
+func leavesHost(next, orig *http.Request) bool {
+	if next == nil || next.URL == nil || orig == nil || orig.URL == nil {
+		return true
+	}
+	a, b := canonicalHost(next.URL), canonicalHost(orig.URL)
+	if a == "" || b == "" {
+		return true
+	}
+	return a != b
+}
+
+func canonicalHost(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		default:
+			port = "0"
+		}
+	}
+	return host + "\n" + port
 }
 
 func blockHVRedirect(orig *http.Request) bool {

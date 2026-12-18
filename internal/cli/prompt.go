@@ -10,12 +10,12 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
@@ -40,9 +40,8 @@ func openTTY() (*os.File, error) {
 }
 
 // watchCancel spawns a goroutine that runs onCancel as soon as ctx is
-// cancelled. For the password prompt, onCancel restores cooked mode
-// and does not close the tty: closing does not wake a blocked read,
-// and term.Restore on a closed fd leaves the shell raw. PromptLine
+// cancelled. The password prompt uses it only to cancel; terminal
+// restore runs in the prompt goroutine's defer, not here. PromptLine
 // still closes its tty so bufio's read returns.
 //
 // The watcher exits when stop is closed (the prompt finished normally)
@@ -70,10 +69,6 @@ type ttyCtl struct {
 	raw        *term.State
 	restoreFD  int
 	hasRestore bool
-	// wakeFD is captured once so a cancel does not call File.Fd while
-	// the caller closes the same *os.File.
-	wakeFD  int
-	hasWake bool
 }
 
 func (c *ttyCtl) enterRaw() error {
@@ -164,18 +159,6 @@ func setNonblock(fd int) error {
 	}
 	_, err = unix.FcntlInt(uintptr(fd), unix.F_SETFL, flags|unix.O_NONBLOCK)
 	return err
-}
-
-// wake unblocks a tty read that the kernel did not interrupt.
-func (c *ttyCtl) wake() {
-	c.mu.Lock()
-	fd, ok := c.wakeFD, c.hasWake
-	c.mu.Unlock()
-	if !ok {
-		return
-	}
-	var b byte
-	_, _, _ = unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TIOCSTI), uintptr(unsafe.Pointer(&b)))
 }
 
 func (c *ttyCtl) restore() {
@@ -289,25 +272,16 @@ func PromptSecret(ctx context.Context, label string) (secret.Secret, error) {
 func promptSecretTTY(ctx context.Context, tty *os.File, label string) (secret.Secret, error) {
 	promptCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	ctl := &ttyCtl{f: tty, wakeFD: int(tty.Fd()), hasWake: true}
+	ctl := &ttyCtl{f: tty}
 	defer ctl.release()
 	// Signals only cancel. The read loop is on this goroutine; it
 	// returns through finish (which zeros the password) and then
 	// flushes and restores. Restoring from the signal goroutine races
-	// the in-flight read.
-	// Cancel, then push a byte into the tty. On macOS a read can stay
-	// blocked after the tty consumes Ctrl-C as SIGINT; close does not
-	// wake it, and TIOCSTI does. The read loop sees the cancel and
-	// drops that byte.
-	stop := watchCancel(promptCtx, func() {
-		cancel()
-		ctl.wake()
-	})
+	// the in-flight read. VTIME wakes the blocking read; a late
+	// TIOCSTI would inject a NUL into the cooked queue after restore.
+	stop := watchCancel(promptCtx, cancel)
 	defer stop()
-	stopHUP := watchSignal(syscall.SIGHUP, func() {
-		cancel()
-		ctl.wake()
-	})
+	stopHUP := watchSignal(syscall.SIGHUP, cancel)
 	defer stopHUP()
 	// Ctrl-C is SIGINT from the tty. A raw read does not see the byte.
 	// Record it separately from SIGHUP: both cancel the local context,
@@ -319,7 +293,6 @@ func promptSecretTTY(ctx context.Context, tty *os.File, label string) (secret.Se
 		default:
 		}
 		cancel()
-		ctl.wake()
 	})
 	defer stopINT()
 
@@ -409,10 +382,11 @@ const ttyReadWait = 15 * time.Millisecond
 // term.ReadPassword, the previous no-echo read. MakeRaw failure takes
 // the same fallback.
 //
-// The masked read runs on this goroutine. The fd is non-blocking;
-// EAGAIN sleeps briefly and tries again. Cancel returns through
-// finish, which zeros the password before this function returns, so
-// nothing stays blocked in unix.Read.
+// The masked read runs on this goroutine. The tty is a blocking open;
+// VTIME makes read return about ten times a second so cancel is
+// noticed without a busy loop. O_NONBLOCK is only the EAGAIN fallback.
+// Cancel returns through finish, which zeros the password before this
+// function returns, so nothing stays blocked in unix.Read.
 func readPassword(ctx context.Context, tty *os.File, ctl *ttyCtl) ([]byte, error) {
 	fd := int(tty.Fd())
 	if !term.IsTerminal(fd) {
@@ -656,32 +630,31 @@ func (k *keyState) accept(b byte) (bool, error) {
 			k.clearPending()
 			return false, nil
 		}
-		var trial [pendingCap]byte
-		copy(trial[:], k.pending[:k.npend])
-		trial[k.npend] = b
-		seq := trial[:k.npend+1]
-		if !utf8.FullRune(seq) && len(seq) < utf8.UTFMax {
-			k.pending[k.npend] = b
-			k.npend++
-			return true, nil
-		}
-		r, size := utf8.DecodeRune(seq)
-		if r == utf8.RuneError && size == 1 {
+		handled, err, _ := useTrial(k.pending[:k.npend], b, func(seq []byte) (bool, error) {
+			if !utf8.FullRune(seq) && len(seq) < utf8.UTFMax {
+				k.pending[k.npend] = b
+				k.npend++
+				return true, nil
+			}
+			r, size := utf8.DecodeRune(seq)
+			if r == utf8.RuneError && size == 1 {
+				k.clearPending()
+				return false, nil
+			}
+			if err := k.commitCopy(seq[:size]); err != nil {
+				return true, err
+			}
 			k.clearPending()
-			return false, nil
-		}
-		if err := k.commitCopy(seq[:size]); err != nil {
-			return true, err
-		}
-		k.clearPending()
-		if size < len(seq) && seq[len(seq)-1] == b && size == len(seq)-1 {
-			return false, nil
-		}
-		if size < len(seq) {
-			copy(k.pending[:], seq[size:])
-			k.npend = len(seq) - size
-		}
-		return true, nil
+			if size < len(seq) && seq[len(seq)-1] == b && size == len(seq)-1 {
+				return false, nil
+			}
+			if size < len(seq) {
+				copy(k.pending[:], seq[size:])
+				k.npend = len(seq) - size
+			}
+			return true, nil
+		})
+		return handled, err
 	}
 	if b >= utf8.RuneSelf {
 		k.pending[0] = b
@@ -689,6 +662,26 @@ func (k *keyState) accept(b byte) (bool, error) {
 		return true, nil
 	}
 	return false, nil
+}
+
+// useTrial copies pending and b into an 8-byte stack array, runs fn,
+// then zeros the array before returning. wiped is that zeroed array.
+// Partial UTF-8 keystrokes must not stay on the stack after accept.
+func useTrial(pending []byte, b byte, fn func(seq []byte) (bool, error)) (handled bool, err error, wiped [pendingCap]byte) {
+	var trial [pendingCap]byte
+	defer func() {
+		zero(trial[:])
+		wiped = trial
+		// Keep the stack buffer live so the zero is not deleted as a dead store.
+		runtime.KeepAlive(&trial)
+	}()
+	n := copy(trial[:], pending)
+	if n < len(trial) {
+		trial[n] = b
+		n++
+	}
+	handled, err = fn(trial[:n])
+	return handled, err, wiped
 }
 
 // escapeDone reports whether seq is a complete escape sequence (arrows

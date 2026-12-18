@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/just-an-oldsalt/proto-mcp/internal/approval"
 	"github.com/just-an-oldsalt/proto-mcp/internal/buildinfo"
@@ -308,34 +309,103 @@ func checkCalendar(ctx context.Context, r *report, st *store.Store) {
 	}
 }
 
+// daemonStartupWait is how long doctor waits for a live daemon to open
+// its socket. protonmcpd blocks on the Touch ID startup gate before
+// the listen, so a single dial right after `daemon install` is a false
+// failure. A daemon that is not loaded, or loaded with no process, is
+// not waited on.
+const (
+	daemonStartupWait = 2 * time.Second
+	daemonStartupTick = 100 * time.Millisecond
+)
+
 // checkDaemon reuses the same primitives as `daemon status` but folds
 // them into a single line plus a targeted fix.
 func checkDaemon(r *report) {
-	plistPath, _ := daemonPlistPath()
-	if _, err := os.Stat(plistPath); err != nil {
-		r.add("daemon", stateFail, "LaunchAgent not installed",
-			"protonmcp daemon install")
-		return
+	installed := false
+	if plistPath, err := daemonPlistPath(); err == nil {
+		if _, statErr := os.Stat(plistPath); statErr == nil {
+			installed = true
+		}
 	}
-	if !labelLoaded() {
-		r.add("daemon", stateFail, "LaunchAgent installed but not loaded by launchd",
-			"protonmcp daemon install")
-		return
+	loaded := installed && labelLoaded()
+	pid := 0
+	socketUp := false
+	sockPath := ""
+	if loaded {
+		sockPath, _ = daemonSocketPath()
+		socketUp = socketReachable(sockPath)
+		pid = daemonPID()
+		if startupWaitNeeded(pid, socketUp) {
+			socketUp = pollSocket(daemonStartupWait, daemonStartupTick, time.Sleep, time.Now, func() bool {
+				return socketReachable(sockPath)
+			})
+		}
 	}
-	sockPath, _ := daemonSocketPath()
-	if !socketReachable(sockPath) {
-		fix := "protonmcp daemon restart"
+	state, detail, fix := daemonLine(installed, loaded, pid, socketUp)
+	if state == stateFail && loaded && !socketUp {
 		if d, err := daemonLogDir(); err == nil {
 			fix += "   (if it stays down: tail " + filepath.Join(d, "daemon.log") + ")"
 		}
-		r.add("daemon", stateFail, "loaded, but the socket isn't accepting connections", fix)
-		return
 	}
-	detail := "running, socket healthy"
-	if pid := daemonPID(); pid > 0 {
-		detail = fmt.Sprintf("running (pid %d), socket healthy", pid)
+	r.add("daemon", state, detail, fix)
+}
+
+// startupWaitNeeded is true only while a daemon process is up and the
+// socket is not. A missing process is already down; polling it makes
+// every doctor run slow.
+func startupWaitNeeded(pid int, socketUp bool) bool {
+	return pid > 0 && !socketUp
+}
+
+// pollSocket probes until the socket accepts, the deadline passes, or
+// a probe succeeds. sleep and now are replaceable so tests do not wait
+// on the wall clock.
+func pollSocket(limit, tick time.Duration, sleep func(time.Duration), now func() time.Time, probe func() bool) bool {
+	if probe == nil || now == nil {
+		return false
 	}
-	r.add("daemon", stateOK, detail, "")
+	deadline := now().Add(limit)
+	for {
+		if probe() {
+			return true
+		}
+		if !now().Before(deadline) {
+			return false
+		}
+		if tick <= 0 || sleep == nil {
+			return false
+		}
+		sleep(tick)
+	}
+}
+
+// daemonLine is the doctor daemon row. A live process with no socket yet
+// is still starting (the Touch ID gate runs before listen), not a failure.
+func daemonLine(installed, loaded bool, pid int, socketUp bool) (checkState, string, string) {
+	if !installed {
+		return stateFail, "LaunchAgent not installed", "protonmcp daemon install"
+	}
+	if !loaded {
+		return stateFail, "LaunchAgent installed but not loaded by launchd", "protonmcp daemon install"
+	}
+	if socketUp {
+		if pid > 0 {
+			return stateOK, fmt.Sprintf("running (pid %d), socket healthy", pid), ""
+		}
+		return stateOK, "running, socket healthy", ""
+	}
+	if pid > 0 {
+		return stateWarn, daemonStartingDetail(pid),
+			"approve the Touch ID prompt if it is showing, then re-run: protonmcp doctor"
+	}
+	return stateFail, "loaded, but the socket isn't accepting connections", "protonmcp daemon restart"
+}
+
+// daemonStartingDetail is the shared wording for a process that has not
+// opened the socket yet.
+func daemonStartingDetail(pid int) string {
+	return fmt.Sprintf("running (pid %d), still starting — waiting for Touch ID approval before the socket opens", pid)
 }
 
 // checkLockState reports whether the running runtime is locked.

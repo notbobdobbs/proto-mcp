@@ -44,5 +44,5 @@ func reopenTTY(fd int) (int, error) {
 	for n < len(buf) && buf[n] != 0 {
 		n++
 	}
-	return unix.Open(string(buf[:n]), unix.O_RDWR|unix.O_NOCTTY, 0)
+	return unix.Open(string(buf[:n]), unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 }

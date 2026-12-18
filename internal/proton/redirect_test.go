@@ -90,6 +90,49 @@ func TestNewManagerInstallsRedirectGuardAtBuild(t *testing.T) {
 	}
 }
 
+func TestLeavesHostIgnoresDefaultHTTPSPort(t *testing.T) {
+	orig := httptest.NewRequest(http.MethodGet, "https://mail-api.proton.me/core/v4/users", nil)
+	same := httptest.NewRequest(http.MethodGet, "https://mail-api.proton.me:443/core/v4/users/me", nil)
+	if leavesHost(same, orig) {
+		t.Fatal("explicit 443 was treated as a different host")
+	}
+	other := httptest.NewRequest(http.MethodGet, "https://evil.example/landed", nil)
+	if !leavesHost(other, orig) {
+		t.Fatal("a different host was allowed")
+	}
+}
+
+func TestNewManagerRefusesCrossHostRedirectOffAuth(t *testing.T) {
+	const uid = "uid-must-not-leave"
+	var otherHits atomic.Int32
+	var sawUID atomic.Value
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherHits.Add(1)
+		sawUID.Store(r.Header.Get("X-Pm-Uid"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(other.Close)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/landed", http.StatusFound)
+	}))
+	t.Cleanup(origin.Close)
+
+	m := NewManager(nil)
+	t.Cleanup(m.Close)
+	c := managerResty(m)
+	c.SetBaseURL(origin.URL)
+	resp, err := c.R().SetHeader("X-Pm-Uid", uid).Get("/core/v4/users")
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	if otherHits.Load() != 0 {
+		t.Fatalf("cross-host target was hit %d times (X-Pm-Uid=%v)", otherHits.Load(), sawUID.Load())
+	}
+	if resp.StatusCode() != http.StatusFound {
+		t.Fatalf("status %d, want the unfollowed 302", resp.StatusCode())
+	}
+}
+
 func TestRedirectGuardAllowsOrdinaryRedirect(t *testing.T) {
 	var hits atomic.Int32
 	var srv *httptest.Server

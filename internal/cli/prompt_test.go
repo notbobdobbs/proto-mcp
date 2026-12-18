@@ -172,6 +172,21 @@ func TestReadMaskedPasswordZeroLengthIsEOF(t *testing.T) {
 	}
 }
 
+func TestUseTrialZeroesKeystrokes(t *testing.T) {
+	handled, err, wiped := useTrial([]byte{0xc3}, 0xa9, func(seq []byte) (bool, error) {
+		if !bytes.Equal(seq, []byte{0xc3, 0xa9}) {
+			t.Fatalf("seq = %x", seq)
+		}
+		return true, nil
+	})
+	if !handled || err != nil {
+		t.Fatalf("handled=%v err=%v", handled, err)
+	}
+	if wiped != [pendingCap]byte{} {
+		t.Fatalf("trial residue %x", wiped)
+	}
+}
+
 func TestReadPasswordNotTerminalDoesNotBlock(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {

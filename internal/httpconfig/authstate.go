@@ -174,7 +174,7 @@ func writeAuthDay(path string, rec AuthDay) error {
 		return err
 	}
 	data = append(data, '\n')
-	return writeAtomic(path, data)
+	return writeAtomic(path, data, false)
 }
 
 func dayKey(t time.Time) string {
