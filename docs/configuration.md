@@ -1,5 +1,53 @@
 # Configuration, locking & observability
 
+## Local source builds and Keychain prompts
+
+A Homebrew install uses Developer ID signatures, so Keychain already
+sees a stable program. A source build is different: each `make all`
+gets a fresh ad-hoc signature, and macOS treats every rebuild as a new
+program. The login Keychain then asks for your password once per
+binary and once per item (`zone.dort.protonmcp`: `store-key`,
+`session`, `http-bearer`).
+
+To keep one identity across rebuilds, create a local certificate once:
+
+```sh
+./scripts/make-local-signing-cert.sh
+make all
+protonmcp daemon install
+```
+
+The certificate is named exactly `proto-mcp local signing`. It lives in
+your login Keychain, lasts 10 years, and is only for proto-mcp on this
+Mac. The private key is non-exportable, and only `/usr/bin/codesign`
+may use it without a prompt. The setup script may ask for your login
+password once. It does not take that password on the command line.
+Re-running the script leaves an existing certificate alone.
+
+If the identity is missing, `make all` still succeeds and prints one
+warning that points at the script.
+
+After you switch to this identity, the first daemon start (and the
+first CLI Keychain access) can still show a Keychain dialog for each
+item. Click **Always Allow**. Do not use
+`security set-generic-password-partition-list` or any other shortcut
+that puts the login password on a command line.
+
+Signing changes the daemon binary, so the recorded SHA-256 from
+install no longer matches. After every rebuild, rerun
+`protonmcp daemon install` before you start the daemon. The integrity
+check itself is unchanged.
+
+Verification: two consecutive cycles of rebuild, `protonmcp daemon
+install`, and daemon restart should show only the Touch ID prompt.
+
+To remove the certificate later:
+
+```sh
+security delete-identity -c "proto-mcp local signing" \
+  ~/Library/Keychains/login.keychain-db
+```
+
 ## Policy
 
 Every tool's behavior is governed by a YAML policy. Defaults live in

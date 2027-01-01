@@ -4,6 +4,12 @@ Operator-side notes for setting up Developer ID signing + notarization
 on a dev machine. Read once, then use the `make sign` / `make
 notarize` targets from then on.
 
+Local source builds are a separate path: `scripts/make-local-signing-cert.sh`
+creates the identity `proto-mcp local signing`, and `make all` uses it
+when it exists. That identity is not a Developer ID and is not used by
+`make sign`. See
+[configuration.md](../docs/configuration.md#local-source-builds-and-keychain-prompts).
+
 ## Prerequisites
 
 1. **Apple Developer Program enrollment** ($99/year). The team has

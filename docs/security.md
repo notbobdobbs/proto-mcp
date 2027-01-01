@@ -142,6 +142,14 @@ it.
   ships. A signed binary carrying that entitlement is killed by the
   kernel at launch. The application-layer Touch ID gate is the practical
   security boundary, by design.
+- **Local signing key.** Source builds can be signed with the
+  self-signed identity `proto-mcp local signing` so Keychain "Always
+  Allow" survives a rebuild. Anything that can use that signing key
+  could impersonate proto-mcp to the Keychain. The key is therefore
+  non-exportable, and only `/usr/bin/codesign` is trusted to use it
+  without a prompt. Anyone who can run `codesign` as you, or who can
+  approve a Keychain prompt for another tool, is inside that boundary.
+  Release binaries still use Developer ID; this identity is local only.
 - **A local account already compromised.** Everything runs as your user.
   Malware already executing as you can read the Keychain (the login
   keychain is not sealed to this binary; see the item above), the

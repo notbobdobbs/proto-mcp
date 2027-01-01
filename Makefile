@@ -141,7 +141,12 @@ $(UNIVERSAL_DIR)/protonmcp-lockwatch: $(LOCKWATCH_DIR)/main.swift
 	@rm -f $@.arm64 $@.amd64
 
 .PHONY: all
+# Re-sign after the compile steps so creating the identity and then
+# running `make all` still signs binaries that were already up to date.
+# Per-binary warnings are suppressed here; --all prints one warning.
+all: SIGN_LOCAL_FLAGS := --quiet-if-missing
 all: $(PROTONMCP) $(PROTONMCPD) $(SHIM) $(TOUCHID) $(LOCKWATCH)
+	@$(LOCAL_SIGN) --all
 
 .PHONY: protonmcp
 protonmcp: $(PROTONMCP)
@@ -152,15 +157,24 @@ protonmcpd: $(PROTONMCPD)
 .PHONY: shim
 shim: $(SHIM)
 
+# Local signing identity. When "proto-mcp local signing" is in the
+# login Keychain, every built binary is re-signed with a fixed
+# identifier so Keychain "Always Allow" survives rebuilds. Missing
+# identity is not a build failure. Release `make sign` is unchanged.
+LOCAL_SIGN := ./scripts/sign-local.sh
+SIGN_LOCAL_FLAGS ?=
+
 $(PROTONMCP): $(GO_INPUTS) go.mod go.sum $(VERSION_STAMP)
 	@mkdir -p $(BINDIR)
 	go build -ldflags "$(LDFLAGS)" -o $@ ./cmd/protonmcp
+	@$(LOCAL_SIGN) $(SIGN_LOCAL_FLAGS) $@ zone.dort.protonmcp.cli
 
 # Daemon variant. Phase 6/A: same internal/serve.Runtime, transport
 # is a Unix socket accept loop instead of stdin/stdout.
 $(PROTONMCPD): $(GO_INPUTS) go.mod go.sum $(VERSION_STAMP)
 	@mkdir -p $(BINDIR)
 	go build -ldflags "$(LDFLAGS)" -o $@ ./cmd/protonmcpd
+	@$(LOCAL_SIGN) $(SIGN_LOCAL_FLAGS) $@ zone.dort.protonmcp.daemon
 
 # Phase 6/B: stdio↔socket forwarder Claude clients spawn instead
 # of serve-stdio. Tiny binary, no internal/ deps; the cross-binary
@@ -168,12 +182,14 @@ $(PROTONMCPD): $(GO_INPUTS) go.mod go.sum $(VERSION_STAMP)
 $(SHIM): $(shell find cmd/protonmcp-shim -name '*.go' 2>/dev/null) go.mod go.sum $(VERSION_STAMP)
 	@mkdir -p $(BINDIR)
 	go build -ldflags "$(SHIM_LDFLAGS)" -o $@ ./cmd/protonmcp-shim
+	@$(LOCAL_SIGN) $(SIGN_LOCAL_FLAGS) $@ zone.dort.protonmcp.shim
 
 # Touch ID helper. swiftc is part of the Xcode command-line tools;
 # CI's macos-14 runner has it, dev machines need `xcode-select
 # --install` if missing.
 $(TOUCHID): $(TOUCHID_DIR)/main.swift
 	swiftc -O -o $@ $<
+	@$(LOCAL_SIGN) $(SIGN_LOCAL_FLAGS) $@ zone.dort.protonmcp.touchid
 
 .PHONY: touchid
 touchid: $(TOUCHID)
@@ -183,9 +199,16 @@ touchid: $(TOUCHID)
 # against AppKit + Foundation.
 $(LOCKWATCH): $(LOCKWATCH_DIR)/main.swift
 	swiftc -O -o $@ $<
+	@$(LOCAL_SIGN) $(SIGN_LOCAL_FLAGS) $@ zone.dort.protonmcp.lockwatch
 
 .PHONY: lockwatch
 lockwatch: $(LOCKWATCH)
+
+# Prints the missing-identity warning used by local builds. Kept as
+# its own target so a test can exercise that path without compiling.
+.PHONY: local-sign-status
+local-sign-status:
+	@$(LOCAL_SIGN) --warn-if-missing
 
 .PHONY: test
 test:
@@ -206,7 +229,7 @@ clean:
 #
 # Operator setup in scripts/signing-setup.md. High-level shape:
 #
-#   make all              # build unsigned
+#   make all              # build; locally signed when the local identity exists
 #   make sign             # codesign each binary with hardened runtime + entitlements
 #   make verify-sign      # codesign --verify (signature shape valid)
 #   make notarize         # zip + submit to notarytool (no staple for CLI binaries)
