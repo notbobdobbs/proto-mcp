@@ -48,6 +48,9 @@ func startHTTPDoor(ctx context.Context, rt *serve.Runtime) *httpmcp.Service {
 	}
 	filing := httpmcp.NewFilingCap(filingPath, nil)
 	filing.Notify = httpmcp.OSNotify
+	if err := filing.CheckWritable(); err != nil {
+		slog.Warn("remote filing state is not writable", "err", err)
+	}
 	filing.Prompt = func(ctx context.Context, title, body string) error {
 		_, err := rt.Broker.Request(ctx, approval.Request{
 			Tool: "http_filing_cap",

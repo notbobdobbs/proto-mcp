@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -427,8 +428,79 @@ func NewFilingCap(path string, now func() time.Time) *FilingCap {
 	c := &FilingCap{path: path, now: now, held: map[uint64]struct{}{}}
 	c.mu.Lock()
 	c.loadLocked()
+	if err := c.checkWritableLocked(); err != nil {
+		c.loadErr = err
+	}
 	c.mu.Unlock()
 	return c
+}
+
+const filingUnwritableNotice = "proto-mcp filing state is not writable; remote filing is off until restart and repair"
+const filingPauseSaveNotice = "proto-mcp could not save the filing pause; remote filing is off until restart and repair"
+
+func (c *FilingCap) CheckWritable() error {
+	if c == nil {
+		return errors.New("remote filing counter is not configured")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.checkWritableLocked()
+}
+
+func (c *FilingCap) checkWritableLocked() error {
+	if c.path == "" {
+		return nil
+	}
+	if err := filingStateWritable(c.path); err != nil {
+		err = fmt.Errorf("remote filing state is not writable: %w", err)
+		slog.Warn("remote filing state is not writable", "err", err)
+		if c.Notify != nil {
+			_ = c.Notify(filingUnwritableNotice)
+		} else {
+			_ = OSNotify(filingUnwritableNotice)
+		}
+		return err
+	}
+	return nil
+}
+
+func filingStateWritable(path string) error {
+	dir := filepath.Dir(path)
+	probeErr := probeFilingDir(dir)
+	jsonErr := openFilingJSONWritable(path)
+	if probeErr == nil && (jsonErr == nil || os.IsNotExist(jsonErr)) {
+		return nil
+	}
+	// A 0500 directory cannot create a marker or a temp file, but an
+	// existing 0600 counter file can still be updated in place.
+	if probeErr != nil && jsonErr == nil {
+		return nil
+	}
+	if jsonErr != nil && !os.IsNotExist(jsonErr) {
+		return jsonErr
+	}
+	return probeErr
+}
+
+func probeFilingDir(dir string) error {
+	probe, err := os.CreateTemp(dir, ".http-filing-probe-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := probe.Name()
+	if err := probe.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return os.Remove(name)
+}
+
+func openFilingJSONWritable(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 func filingCreatedPath(path string) string {
@@ -507,6 +579,10 @@ func (c *FilingCap) Authorize(ctx context.Context, prompt func(context.Context, 
 	if err := c.readyLocked(); err != nil {
 		return err
 	}
+	if err := c.checkWritableLocked(); err != nil {
+		c.loadErr = err
+		return err
+	}
 	c.rollLocked()
 	if c.st.Paused || c.st.Broken {
 		if c.st.Broken {
@@ -558,6 +634,14 @@ func (c *FilingCap) pauseLocked(paused error) error {
 		c.markBrokenLocked(fmt.Errorf("remote filing pause could not be saved: %w", saveErr))
 	}
 	return paused
+}
+
+func (c *FilingCap) notifyPauseSaveFailureLocked() {
+	if c.Notify != nil {
+		_ = c.Notify(filingPauseSaveNotice)
+		return
+	}
+	_ = OSNotify(filingPauseSaveNotice)
 }
 
 func (c *FilingCap) RecordSuccess(_ string) error {
@@ -634,8 +718,11 @@ func (c *FilingCap) persistLocked() error {
 func (c *FilingCap) markBrokenLocked(err error) {
 	c.st.Broken = true
 	c.broken = err
-	_ = writeSticky(filingBrokenPath(c.path), []byte("broken\n"))
-	_ = c.persistLocked()
+	markerErr := writeSticky(filingBrokenPath(c.path), []byte("broken\n"))
+	saveErr := c.persistLocked()
+	if markerErr != nil && saveErr != nil {
+		c.notifyPauseSaveFailureLocked()
+	}
 }
 
 func (c *FilingCap) saveInPlaceLocked() error {

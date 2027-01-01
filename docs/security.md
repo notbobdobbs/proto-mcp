@@ -106,6 +106,7 @@ it.
 
 - **Remote filing counter first-start after local deletion.** Deleting both `http-filing.json` and `http-filing.json.created` needs local write access on the Mac and looks like a first start.
 - **Proton-side change after the mirror re-check.** Remote `mail_move` and `mail_label` re-check the local mirror immediately before `LabelMessages`. A folder change on Proton between that read and the API call is outside this mirror-based design.
+- **Unpersisted filing pause after permissions are restored.** If a deny or broken state cannot be written to the marker or the counter file, remote filing stays refused while the state directory remains unwritable. If those permissions are later restored before a restart, the leftover readable counter file may not show the pause. That needs local filesystem tampering or a disk fault.
 
 - **Prompt injection from email content.** `mail_read` and
   `mail_read_thread` are allow-by-default, so a malicious message *can*
@@ -295,7 +296,10 @@ The socket's peer checks stay; they simply do not apply to HTTP.
   Residual risks: deleting both the counter file and its `.created`
   marker needs local write access and looks like a first start. A
   Proton-side folder change between the mirror re-check and
-  `LabelMessages` is outside the mirror-based design.
+  `LabelMessages` is outside the mirror-based design. A deny or
+  broken state that cannot be written anywhere, followed by restored
+  permissions before a restart, can leave a readable unpaused counter
+  file. That needs local filesystem tampering or a disk fault.
 - **The off-site kill switch is the Tailscale admin console.** Disable
   Funnel, or disable this Mac's node. That cuts the network when you
   are not at the Mac. The daemon may still be listening on loopback.

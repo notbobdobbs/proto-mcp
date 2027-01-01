@@ -623,6 +623,114 @@ func TestFilingCapBrokenStateSurvivesRestart(t *testing.T) {
 	}
 }
 
+func makeFilingUnwritable(t *testing.T, dir, path string) {
+	t.Helper()
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0o700)
+		_ = os.Chmod(path, 0o600)
+	})
+}
+
+func TestFilingCapUnwritableDenyRestartStaysRefused(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "http-filing.json")
+	now := time.Date(2027, 1, 1, 16, 0, 0, 0, time.Local)
+	clock := func() time.Time { return now }
+	okPrompt := func(context.Context, string, string) error { return nil }
+	var notices []string
+	notify := func(text string) error {
+		notices = append(notices, text)
+		return nil
+	}
+	cap := NewFilingCap(path, clock)
+	cap.Notify = notify
+	for i := 0; i < 300; i++ {
+		if err := cap.Authorize(context.Background(), okPrompt, notify); err != nil {
+			t.Fatal(err)
+		}
+		if err := cap.RecordSuccess("mail_move"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deny := func(context.Context, string, string) error {
+		makeFilingUnwritable(t, dir, path)
+		return errFilingDenied
+	}
+	if err := cap.Authorize(context.Background(), deny, notify); err == nil {
+		t.Fatal("deny should refuse")
+	}
+	found := false
+	for _, n := range notices {
+		if n == "proto-mcp could not save the filing pause; remote filing is off until restart and repair" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing persist-failure notification: %v", notices)
+	}
+	if err := cap.Authorize(context.Background(), okPrompt, notify); err == nil {
+		t.Fatal("unwritable filing state allowed another remote filing call")
+	}
+	restarted := NewFilingCap(path, clock)
+	restarted.Notify = notify
+	if err := restarted.Authorize(context.Background(), okPrompt, notify); err == nil {
+		t.Fatal("restart with unwritable filing state resumed remote filing")
+	}
+}
+
+func TestFilingCapUnwritableRecordSuccessRestartStaysRefused(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "http-filing.json")
+	now := time.Date(2027, 1, 1, 17, 0, 0, 0, time.Local)
+	clock := func() time.Time { return now }
+	okPrompt := func(context.Context, string, string) error { return nil }
+	notify := func(string) error { return nil }
+	cap := NewFilingCap(path, clock)
+	if err := cap.Authorize(context.Background(), okPrompt, notify); err != nil {
+		t.Fatal(err)
+	}
+	makeFilingUnwritable(t, dir, path)
+	if err := cap.RecordSuccess("mail_move"); err == nil {
+		t.Fatal("persist failure should refuse further filing")
+	}
+	restarted := NewFilingCap(path, clock)
+	if err := restarted.Authorize(context.Background(), okPrompt, notify); err == nil {
+		t.Fatal("restart with unwritable filing state cleared a persist failure")
+	}
+}
+
+func TestFilingCapUnwritableFirstAuthorizeRefused(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "http-filing.json")
+	now := time.Date(2027, 1, 1, 18, 0, 0, 0, time.Local)
+	clock := func() time.Time { return now }
+	okPrompt := func(context.Context, string, string) error { return nil }
+	var notices []string
+	notify := func(text string) error {
+		notices = append(notices, text)
+		return nil
+	}
+	cap := NewFilingCap(path, clock)
+	cap.Notify = notify
+	makeFilingUnwritable(t, dir, path)
+	if err := cap.Authorize(context.Background(), okPrompt, notify); err == nil {
+		t.Fatal("first Authorize succeeded on unwritable filing state")
+	}
+	if len(notices) == 0 {
+		t.Fatal("unwritable filing state did not post a Mac notification")
+	}
+	restarted := NewFilingCap(path, clock)
+	if err := restarted.Authorize(context.Background(), okPrompt, notify); err == nil {
+		t.Fatal("restart with unwritable filing state allowed the first Authorize")
+	}
+}
+
 func TestFilingCapDoubleReleaseDoesNotUndercount(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "http-filing.json")

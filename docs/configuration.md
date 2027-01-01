@@ -263,8 +263,12 @@ atomic counter save fails, updates the existing `http-filing.json` in
 place. If the counter cannot be confirmed after a restart, remote move
 and label stay refused. A persist failure writes `http-filing.broken`.
 Recovery is a deliberate local action: run `protonmcp http filing reset`
-on this Mac, or delete those marker files by hand. There is no remote
-tool for that reset.
+on this Mac. Deleting only a marker file does not lift a pause, because
+the counter file can still say paused or broken. The reset takes effect
+after a daemon restart. There is no remote tool for that reset. Before
+every remote move or label, and at daemon start, the daemon checks that
+the filing state directory and `http-filing.json` are writable. If they
+are not, remote move and label are refused.
 
 If you add `labels_create`, `labels_update`, `folders_create`, or
 `folders_update`, each still requires Touch ID, but one approval opens
