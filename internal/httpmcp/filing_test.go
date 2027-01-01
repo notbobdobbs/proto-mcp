@@ -129,6 +129,9 @@ func TestRemoteMoveAndLabelRefuseSpamTrashAndMissingMirror(t *testing.T) {
 	st := filingStore(t)
 	seedInbox(t, st, "in-spam", "spam")
 	seedInbox(t, st, "in-trash", "trash")
+	seedInbox(t, st, "in-spam-id", "4")
+	seedInbox(t, st, "in-trash-id", "3")
+	seedInbox(t, st, "in-snoozed-id", "16")
 	seedInbox(t, st, "in-inbox", "inbox")
 	seedLabel(t, st, "user-label-1", "Bills", 1)
 
@@ -142,6 +145,12 @@ func TestRemoteMoveAndLabelRefuseSpamTrashAndMissingMirror(t *testing.T) {
 			`{"message_id":"in-spam","destination":"inbox"}`, "Spam"},
 		{"move trash", func(a json.RawMessage) error { return MoveRefused(context.Background(), st, a) },
 			`{"message_id":"in-trash","destination":"inbox"}`, "Trash"},
+		{"move folder 4", func(a json.RawMessage) error { return MoveRefused(context.Background(), st, a) },
+			`{"message_id":"in-spam-id","destination":"inbox"}`, "Spam"},
+		{"move folder 3", func(a json.RawMessage) error { return MoveRefused(context.Background(), st, a) },
+			`{"message_id":"in-trash-id","destination":"inbox"}`, "Trash"},
+		{"label folder 16", func(a json.RawMessage) error { return LabelRefused(context.Background(), st, a) },
+			`{"message_id":"in-snoozed-id","label_id":"10","action":"add"}`, "system"},
 		{"label spam", func(a json.RawMessage) error { return LabelRefused(context.Background(), st, a) },
 			`{"message_id":"in-spam","label_id":"user-label-1","action":"add"}`, "Spam"},
 		{"label trash", func(a json.RawMessage) error { return LabelRefused(context.Background(), st, a) },
@@ -570,22 +579,73 @@ func TestFilingCapDenySaveFailureKeepsPauseAcrossRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Remove(path); err != nil {
+	if err := os.Chmod(dir, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(path, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 	deny := func(context.Context, string, string) error { return errFilingDenied }
 	if err := cap.Authorize(context.Background(), deny, notify); err == nil {
 		t.Fatal("deny should refuse")
 	}
-	if err := cap.Authorize(context.Background(), okPrompt, notify); err == nil {
-		t.Fatal("in-memory pause lost after save failure")
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
 	}
 	restarted := NewFilingCap(path, clock)
 	if err := restarted.Authorize(context.Background(), okPrompt, notify); err == nil {
-		t.Fatal("restart resumed remote filing after a failed pause save")
+		t.Fatal("restart resumed remote filing from the leftover unpaused counter file")
+	}
+}
+
+func TestFilingCapBrokenStateSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "http-filing.json")
+	now := time.Date(2027, 1, 1, 17, 0, 0, 0, time.Local)
+	clock := func() time.Time { return now }
+	okPrompt := func(context.Context, string, string) error { return nil }
+	notify := func(string) error { return nil }
+	cap := NewFilingCap(path, clock)
+	if err := cap.Authorize(context.Background(), okPrompt, notify); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if err := cap.RecordSuccess("mail_move"); err == nil {
+		t.Fatal("persist failure should mark the counter broken")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewFilingCap(path, clock)
+	if err := restarted.Authorize(context.Background(), okPrompt, notify); err == nil {
+		t.Fatal("restart cleared a broken filing counter")
+	}
+}
+
+func TestFilingCapDoubleReleaseDoesNotUndercount(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "http-filing.json")
+	now := time.Date(2027, 1, 1, 18, 0, 0, 0, time.Local)
+	cap := NewFilingCap(path, func() time.Time { return now })
+	okPrompt := func(context.Context, string, string) error { return nil }
+	notify := func(string) error { return nil }
+	first, err := cap.Reserve(context.Background(), okPrompt, notify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := cap.Reserve(context.Background(), okPrompt, notify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cap.Release(first)
+	cap.Release(first)
+	if cap.Count() != 1 {
+		t.Fatalf("count after double release = %d, want 1", cap.Count())
+	}
+	cap.Release(second)
+	if cap.Count() != 0 {
+		t.Fatalf("count after releasing the second reservation = %d, want 0", cap.Count())
 	}
 }
 

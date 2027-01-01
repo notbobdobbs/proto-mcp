@@ -119,9 +119,9 @@ type Middleware struct {
 	// filingBefore runs after the guard for remote mail_move and
 	// mail_label. It may raise the daily-cap Touch ID prompt.
 	// A nil hook denies those HTTP tools.
-	filingBefore  func(context.Context, string) error
+	filingBefore  func(context.Context, string) (uint64, error)
 	filingAfter   func(string)
-	filingRelease func(string)
+	filingRelease func(uint64)
 	// crudHit / crudGrant implement the HTTP 5-minute window that
 	// covers any of the four label/folder create and update calls.
 	crudHit   func() bool
@@ -195,6 +195,7 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 		started        = time.Now()
 		filingFrom     string
 		filingReserved bool
+		filingToken    uint64
 	)
 
 	// SECURITY D20 — a caller stashed on the context is
@@ -284,6 +285,10 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 
 	defer func() {
 		if r := recover(); r != nil {
+			if filingReserved && m.filingRelease != nil {
+				m.filingRelease(filingToken)
+				filingReserved = false
+			}
 			outcome = audit.OutcomeError
 			errMsg = fmt.Sprintf("handler panic: %v", r)
 			logger.Warn("tool handler panicked",
@@ -415,12 +420,14 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 			errMsg = t.Name + " refused: the remote filing counter is not configured"
 			return ErrorResult("%s", errMsg), nil
 		}
-		if err := m.filingBefore(ctx, t.Name); err != nil {
+		token, err := m.filingBefore(ctx, t.Name)
+		if err != nil {
 			outcome = audit.OutcomeDenied
 			errMsg = err.Error()
 			return ErrorResult("%s", err.Error()), nil
 		}
 		filingReserved = true
+		filingToken = token
 		// Guards and the daily counter have passed. Remote
 		// mail_move and mail_label skip the per-call Touch ID
 		// prompt; the daily cap is the remaining approval.
@@ -435,6 +442,10 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 
 	switch decision {
 	case policy.DecisionDeny:
+		if filingReserved && m.filingRelease != nil {
+			m.filingRelease(filingToken)
+			filingReserved = false
+		}
 		outcome = audit.OutcomeDenied
 		errMsg = "policy denied"
 		return ErrorResult("tool %s denied by policy", t.Name), nil
@@ -506,7 +517,7 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 	}, args)
 	if herr != nil {
 		if filingReserved && m.filingRelease != nil {
-			m.filingRelease(t.Name)
+			m.filingRelease(filingToken)
 		}
 		var jr *Error
 		if errors.As(herr, &jr) {
@@ -521,7 +532,7 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 	}
 	if res == nil {
 		if filingReserved && m.filingRelease != nil {
-			m.filingRelease(t.Name)
+			m.filingRelease(filingToken)
 		}
 		outcome = audit.OutcomeError
 		errMsg = "tool returned nil result with no error"
@@ -532,7 +543,7 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 		// #128: handlers report failures (a refused send, a failed
 		// SendDraft) as ErrorResult(...), nil. That is not a success.
 		if filingReserved && m.filingRelease != nil {
-			m.filingRelease(t.Name)
+			m.filingRelease(filingToken)
 		}
 		outcome = audit.OutcomeError
 		errMsg = firstText(res)

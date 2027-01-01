@@ -119,7 +119,7 @@ func runHTTP(ctx context.Context, args []string) error {
 func runHTTPWith(ctx context.Context, args []string, deps httpDeps) error {
 	deps.fill()
 	if len(args) == 0 {
-		return errors.New("usage: protonmcp http {enable|disable|status|token rotate|token revoke|token show}")
+		return errors.New("usage: protonmcp http {enable|disable|status|token rotate|token revoke|token show|filing reset}")
 	}
 	switch args[0] {
 	case "enable":
@@ -132,6 +132,8 @@ func runHTTPWith(ctx context.Context, args []string, deps httpDeps) error {
 		return runHTTPActivity(args[1:])
 	case "token":
 		return deps.token(ctx, args[1:])
+	case "filing":
+		return deps.filing(args[1:])
 	default:
 		return fmt.Errorf("unknown http subcommand: %s", args[0])
 	}
@@ -377,6 +379,20 @@ func (d *httpDeps) clearIfOurs(text string) {
 		return
 	}
 	_ = d.board.Clear()
+}
+
+func (d httpDeps) filing(args []string) error {
+	if len(args) != 1 || args[0] != "reset" {
+		return errors.New("usage: protonmcp http filing reset")
+	}
+	if d.configPath == "" {
+		return errors.New("http filing reset: no config path")
+	}
+	if err := httpmcp.ResetFilingMarkers(d.configPath); err != nil {
+		return err
+	}
+	fmt.Fprintln(d.stdout, "remote filing pause and broken markers cleared")
+	return nil
 }
 
 func runHTTPActivity(args []string) error {

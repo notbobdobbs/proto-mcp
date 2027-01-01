@@ -81,7 +81,7 @@ func TestHTTPToolsListHonorsExplicitRemoteTools(t *testing.T) {
 	s.cfg.RemoteTools = []string{"mail_read", "mail_move"}
 	s.cfg.RemoteToolsSet = true
 	s.MCP.UseFilingGuard(func(context.Context, string, json.RawMessage) error { return nil })
-	s.MCP.UseFilingCap(func(context.Context, string) error { return nil }, func(string) {})
+	s.MCP.UseFilingCap(func(context.Context, string) (uint64, error) { return 1, nil }, func(string) {})
 	s.MCP.Register(mcp.Tool{
 		Name:        "mail_move",
 		Description: "move",
@@ -139,7 +139,7 @@ func TestHTTPMailMoveGuardRunsBeforeHandler(t *testing.T) {
 	s.MCP.UseFilingGuard(func(ctx context.Context, tool string, args json.RawMessage) error {
 		return FilingRefused(ctx, st, tool, args)
 	})
-	s.MCP.UseFilingCap(func(context.Context, string) error { return nil }, func(string) {})
+	s.MCP.UseFilingCap(func(context.Context, string) (uint64, error) { return 1, nil }, func(string) {})
 	s.MCP.Register(mcp.Tool{
 		Name:        "mail_move",
 		Description: "move",
@@ -169,6 +169,7 @@ func TestHTTPMailMoveSkipsPerCallTouchIDUntilDailyCap(t *testing.T) {
 	cap.Prompt = func(context.Context, string, string) error { return nil }
 	cap.Notify = func(string) error { return nil }
 	s.MCP.UseFilingCap(cap.AuthorizeCall, func(tool string) { _ = cap.RecordSuccess(tool) })
+	s.MCP.UseFilingRelease(cap.ReleaseCall)
 	s.MCP.UseFilingCanon(CanonicalFilingArgs)
 
 	helperOut := filepath.Join(t.TempDir(), "prompts")
@@ -295,7 +296,7 @@ func TestHTTPFilingAuditAppendsMove(t *testing.T) {
 	s.MCP.UseFilingAudit(func(tool string, args json.RawMessage, result *mcp.ToolResult) {
 		_ = RecordFilingAudit(auditPath, st, tool, args, result)
 	})
-	s.MCP.UseFilingCap(func(context.Context, string) error { return nil }, func(string) {})
+	s.MCP.UseFilingCap(func(context.Context, string) (uint64, error) { return 1, nil }, func(string) {})
 	s.MCP.Register(mcp.Tool{
 		Name:        "mail_move",
 		Description: "move",
@@ -356,6 +357,66 @@ func TestStdioMailMoveStillRequiresApproval(t *testing.T) {
 	}
 	if _, err := os.Stat(helperOut); err != nil {
 		t.Fatal("stdio mail_move did not raise a Touch ID prompt")
+	}
+}
+
+func TestEmptyStdioTransportMailMoveStillRequiresApproval(t *testing.T) {
+	s, st, _, _ := testService(t)
+	seedInbox(t, st, "msg-1", "inbox")
+	helperOut := filepath.Join(t.TempDir(), "prompts")
+	helper := filepath.Join(t.TempDir(), "fake-touchid")
+	script := "#!/bin/sh\necho prompt >> '" + helperOut + "'\ncat >/dev/null\nexit 1\n"
+	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	broker, err := approval.New(helper, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.MCP.UseApproval(broker)
+	var ran int
+	s.MCP.Register(mcp.Tool{
+		Name:        "mail_move",
+		Description: "move",
+		InputSchema: []byte(`{"type":"object"}`),
+		Handler: func(mcp.Context, json.RawMessage) (*mcp.ToolResult, error) {
+			ran++
+			return mcp.StructuredResult(map[string]string{"ok": "yes"})
+		},
+	})
+	ctx := caller.WithCaller(context.Background(), caller.Caller{
+		Transport: "", PID: 42, UID: 501, Binary: "/synthetic/client",
+	})
+	conn := &mcp.Conn{}
+	init := s.MCP.Dispatch(ctx, conn, &mcp.Request{JSONRPC: "2.0", ID: json.RawMessage(`1`), Method: "initialize", Params: json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}`)})
+	if init.Error != nil {
+		t.Fatal(init.Error)
+	}
+	_ = s.MCP.Dispatch(ctx, conn, &mcp.Request{JSONRPC: "2.0", Method: "notifications/initialized"})
+	resp := s.MCP.Dispatch(ctx, conn, &mcp.Request{JSONRPC: "2.0", ID: json.RawMessage(`2`), Method: "tools/call", Params: json.RawMessage(`{"name":"mail_move","arguments":{"message_id":"msg-1","destination":"archive"}}`)})
+	raw, _ := json.Marshal(resp.Result)
+	if ran != 0 {
+		t.Fatalf("empty-transport mail_move ran without approval: %s", raw)
+	}
+	if _, err := os.Stat(helperOut); err != nil {
+		t.Fatal("empty-transport mail_move did not raise a Touch ID prompt")
+	}
+
+	ran = 0
+	_ = os.Remove(helperOut)
+	conn = &mcp.Conn{}
+	init = s.MCP.Dispatch(context.Background(), conn, &mcp.Request{JSONRPC: "2.0", ID: json.RawMessage(`1`), Method: "initialize", Params: json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}`)})
+	if init.Error != nil {
+		t.Fatal(init.Error)
+	}
+	_ = s.MCP.Dispatch(context.Background(), conn, &mcp.Request{JSONRPC: "2.0", Method: "notifications/initialized"})
+	resp = s.MCP.Dispatch(context.Background(), conn, &mcp.Request{JSONRPC: "2.0", ID: json.RawMessage(`2`), Method: "tools/call", Params: json.RawMessage(`{"name":"mail_move","arguments":{"message_id":"msg-1","destination":"archive"}}`)})
+	raw, _ = json.Marshal(resp.Result)
+	if ran != 0 {
+		t.Fatalf("default stdio mail_move ran without approval: %s", raw)
+	}
+	if _, err := os.Stat(helperOut); err != nil {
+		t.Fatal("default stdio mail_move did not raise a Touch ID prompt")
 	}
 }
 

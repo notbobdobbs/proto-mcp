@@ -266,11 +266,15 @@ func mirroredMessage(ctx context.Context, st *store.Store, tool, id string) (sto
 }
 
 func refuseSpamOrTrash(tool string, m store.Message) error {
-	switch strings.ToLower(strings.TrimSpace(m.Folder)) {
-	case "spam":
+	folder := strings.ToLower(strings.TrimSpace(m.Folder))
+	switch folder {
+	case "spam", "4":
 		return fmt.Errorf("%s refused: the message is in Spam", tool)
-	case "trash":
+	case "trash", "3":
 		return fmt.Errorf("%s refused: the message is in Trash", tool)
+	}
+	if purelyNumericID(folder) {
+		return fmt.Errorf("%s refused: the message is in a system folder", tool)
 	}
 	return nil
 }
@@ -395,12 +399,14 @@ func mirroredUserFolder(ctx context.Context, st *store.Store, id string) bool {
 // is a fresh start only on first-ever creation; any later read or
 // parse error fails closed.
 type FilingCap struct {
-	path    string
-	now     func() time.Time
-	mu      sync.Mutex
-	st      filingState
-	loadErr error
-	broken  error
+	path      string
+	now       func() time.Time
+	mu        sync.Mutex
+	st        filingState
+	loadErr   error
+	broken    error
+	nextToken uint64
+	held      map[uint64]struct{}
 
 	Prompt func(context.Context, string, string) error
 	Notify func(string) error
@@ -411,13 +417,14 @@ type filingState struct {
 	Count     int    `json:"count"`
 	Allowance int    `json:"allowance"`
 	Paused    bool   `json:"paused"`
+	Broken    bool   `json:"broken"`
 }
 
 func NewFilingCap(path string, now func() time.Time) *FilingCap {
 	if now == nil {
 		now = time.Now
 	}
-	c := &FilingCap{path: path, now: now}
+	c := &FilingCap{path: path, now: now, held: map[uint64]struct{}{}}
 	c.mu.Lock()
 	c.loadLocked()
 	c.mu.Unlock()
@@ -429,6 +436,20 @@ func filingCreatedPath(path string) string {
 		return ""
 	}
 	return path + ".created"
+}
+
+func filingPausedPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(path), "http-filing.paused-until")
+}
+
+func filingBrokenPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(path), "http-filing.broken")
 }
 
 func FilingStatePath(configPath string) string {
@@ -445,8 +466,8 @@ func (c *FilingCap) Count() int {
 	return c.st.Count
 }
 
-func (c *FilingCap) AuthorizeCall(ctx context.Context, _ string) error {
-	return c.Authorize(ctx, c.prompt, c.notify)
+func (c *FilingCap) AuthorizeCall(ctx context.Context, _ string) (uint64, error) {
+	return c.Reserve(ctx, c.prompt, c.notify)
 }
 
 func (c *FilingCap) prompt(ctx context.Context, title, body string) error {
@@ -463,6 +484,20 @@ func (c *FilingCap) notify(text string) error {
 	return c.Notify(text)
 }
 
+func (c *FilingCap) Reserve(ctx context.Context, prompt func(context.Context, string, string) error, notify func(string) error) (uint64, error) {
+	if err := c.Authorize(ctx, prompt, notify); err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.nextToken++
+	if c.held == nil {
+		c.held = map[uint64]struct{}{}
+	}
+	c.held[c.nextToken] = struct{}{}
+	return c.nextToken, nil
+}
+
 func (c *FilingCap) Authorize(ctx context.Context, prompt func(context.Context, string, string) error, notify func(string) error) error {
 	if c == nil {
 		return errors.New("remote filing counter is not configured")
@@ -473,7 +508,10 @@ func (c *FilingCap) Authorize(ctx context.Context, prompt func(context.Context, 
 		return err
 	}
 	c.rollLocked()
-	if c.st.Paused {
+	if c.st.Paused || c.st.Broken {
+		if c.st.Broken {
+			return errors.New("remote filing counter is broken; run protonmcp http filing reset on this Mac")
+		}
 		return errors.New("remote mail_move and mail_label are paused until local midnight")
 	}
 	if c.st.Count >= c.st.Allowance {
@@ -482,9 +520,9 @@ func (c *FilingCap) Authorize(ctx context.Context, prompt func(context.Context, 
 		}
 	}
 	c.st.Count++
-	if err := c.saveLocked(); err != nil {
+	if err := c.persistLocked(); err != nil {
 		c.st.Count--
-		c.broken = fmt.Errorf("remote filing counter could not be saved: %w", err)
+		c.markBrokenLocked(fmt.Errorf("remote filing counter could not be saved: %w", err))
 		return c.broken
 	}
 	return nil
@@ -503,9 +541,9 @@ func (c *FilingCap) promptForMoreLocked(ctx context.Context, prompt func(context
 		return c.pauseLocked(paused)
 	}
 	c.st.Allowance += filingStep
-	if err := c.saveLocked(); err != nil {
+	if err := c.persistLocked(); err != nil {
 		c.st.Allowance -= filingStep
-		c.broken = fmt.Errorf("remote filing counter could not be saved: %w", err)
+		c.markBrokenLocked(fmt.Errorf("remote filing counter could not be saved: %w", err))
 		return c.broken
 	}
 	return nil
@@ -513,9 +551,11 @@ func (c *FilingCap) promptForMoreLocked(ctx context.Context, prompt func(context
 
 func (c *FilingCap) pauseLocked(paused error) error {
 	c.st.Paused = true
-	if err := c.saveLocked(); err != nil {
-		c.broken = fmt.Errorf("remote filing pause could not be saved: %w", err)
-		return paused
+	day := c.now().In(time.Local).Format("2006-01-02")
+	markerErr := writeSticky(filingPausedPath(c.path), []byte(day+"\n"))
+	saveErr := c.persistLocked()
+	if markerErr != nil && saveErr != nil {
+		c.markBrokenLocked(fmt.Errorf("remote filing pause could not be saved: %w", saveErr))
 	}
 	return paused
 }
@@ -530,15 +570,16 @@ func (c *FilingCap) RecordSuccess(_ string) error {
 		return err
 	}
 	if err := c.saveLocked(); err != nil {
-		c.broken = fmt.Errorf("remote filing counter could not be saved: %w", err)
+		c.markBrokenLocked(fmt.Errorf("remote filing counter could not be saved: %w", err))
 		return c.broken
 	}
 	return nil
 }
 
 // Release returns a reserved slot after a remote move or label fails.
-func (c *FilingCap) Release(_ string) {
-	if c == nil {
+// A second Release of the same token is ignored.
+func (c *FilingCap) Release(token uint64) {
+	if c == nil || token == 0 {
 		return
 	}
 	c.mu.Lock()
@@ -546,13 +587,19 @@ func (c *FilingCap) Release(_ string) {
 	if c.loadErr != nil {
 		return
 	}
+	if _, ok := c.held[token]; !ok {
+		return
+	}
+	delete(c.held, token)
 	if c.st.Count > 0 {
 		c.st.Count--
 	}
-	if err := c.saveLocked(); err != nil {
-		c.broken = fmt.Errorf("remote filing counter could not be saved: %w", err)
+	if err := c.persistLocked(); err != nil {
+		c.markBrokenLocked(fmt.Errorf("remote filing counter could not be saved: %w", err))
 	}
 }
+
+func (c *FilingCap) ReleaseCall(token uint64) { c.Release(token) }
 
 func (c *FilingCap) readyLocked() error {
 	if c.loadErr != nil {
@@ -567,11 +614,51 @@ func (c *FilingCap) readyLocked() error {
 func (c *FilingCap) rollLocked() {
 	day := c.now().In(time.Local).Format("2006-01-02")
 	if c.st.Day != day {
-		c.st = filingState{Day: day, Allowance: filingStep}
+		broken := c.st.Broken
+		c.st = filingState{Day: day, Allowance: filingStep, Broken: broken}
 	}
 	if c.st.Allowance <= 0 {
 		c.st.Allowance = filingStep
 	}
+}
+
+func (c *FilingCap) persistLocked() error {
+	if err := c.saveLocked(); err != nil {
+		if inPlace := c.saveInPlaceLocked(); inPlace != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *FilingCap) markBrokenLocked(err error) {
+	c.st.Broken = true
+	c.broken = err
+	_ = writeSticky(filingBrokenPath(c.path), []byte("broken\n"))
+	_ = c.persistLocked()
+}
+
+func (c *FilingCap) saveInPlaceLocked() error {
+	if c.path == "" {
+		return nil
+	}
+	data, err := json.Marshal(c.st)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(c.path, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(append(data, '\n')); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func (c *FilingCap) loadLocked() {
@@ -597,7 +684,11 @@ func (c *FilingCap) loadLocked() {
 		}
 		day := c.now().In(time.Local).Format("2006-01-02")
 		if st.Day != day {
-			c.st = filingState{Day: day, Allowance: filingStep}
+			c.st = filingState{Day: day, Allowance: filingStep, Broken: st.Broken}
+			c.applyMarkersLocked()
+			if c.loadErr != nil {
+				return
+			}
 			if err := c.saveLocked(); err != nil {
 				c.loadErr = fmt.Errorf("remote filing counter could not be saved: %w", err)
 			}
@@ -607,6 +698,7 @@ func (c *FilingCap) loadLocked() {
 			st.Allowance = filingStep
 		}
 		c.st = st
+		c.applyMarkersLocked()
 	case os.IsNotExist(err) && os.IsNotExist(markerErr):
 		c.rollLocked()
 		if err := c.saveLocked(); err != nil {
@@ -616,6 +708,7 @@ func (c *FilingCap) loadLocked() {
 		if err := os.WriteFile(created, []byte("created\n"), 0o600); err != nil {
 			c.loadErr = fmt.Errorf("remote filing counter marker could not be written: %w", err)
 		}
+		c.applyMarkersLocked()
 	case os.IsNotExist(err):
 		c.loadErr = errors.New("remote filing counter file is missing; remote mail_move and mail_label are refused")
 	default:
@@ -648,13 +741,120 @@ func (c *FilingCap) saveLocked() error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpName, c.path); err != nil {
 		return err
 	}
-	return os.Chmod(c.path, 0o600)
+	if err := os.Chmod(c.path, 0o600); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(c.path))
+}
+
+func (c *FilingCap) applyMarkersLocked() {
+	day := c.now().In(time.Local).Format("2006-01-02")
+	if data, err := os.ReadFile(filingBrokenPath(c.path)); err == nil && len(strings.TrimSpace(string(data))) > 0 {
+		c.st.Broken = true
+		c.loadErr = errors.New("remote filing counter is broken; run protonmcp http filing reset on this Mac")
+		return
+	} else if err != nil && !os.IsNotExist(err) {
+		c.loadErr = fmt.Errorf("remote filing broken marker is unreadable: %w", err)
+		return
+	}
+	if c.st.Broken {
+		c.loadErr = errors.New("remote filing counter is broken; run protonmcp http filing reset on this Mac")
+		return
+	}
+	data, err := os.ReadFile(filingPausedPath(c.path))
+	if err != nil && !os.IsNotExist(err) {
+		c.loadErr = fmt.Errorf("remote filing pause marker is unreadable: %w", err)
+		return
+	}
+	if err == nil && strings.TrimSpace(string(data)) == day {
+		c.st.Paused = true
+	}
+}
+
+func writeSticky(path string, data []byte) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".http-filing-sticky-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
+// ResetFilingMarkers clears the local pause and broken markers. It is
+// a deliberate on-Mac recovery step, not a remote tool.
+func ResetFilingMarkers(configPath string) error {
+	dir := filepath.Dir(configPath)
+	for _, name := range []string{"http-filing.paused-until", "http-filing.broken"} {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	path := filepath.Join(dir, "http-filing.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var st filingState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return err
+	}
+	st.Paused = false
+	st.Broken = false
+	out, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	return writeSticky(path, append(out, '\n'))
 }
 
 // CRUDWindow is the HTTP-only 5-minute approval covering labels_create,

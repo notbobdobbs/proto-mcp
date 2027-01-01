@@ -147,6 +147,7 @@ protonmcp http disable         # writes enabled: false even if the file is broke
 protonmcp http status          # enabled, listen address, token present or absent, live sessions, unlock age, listening
 protonmcp http status --debug  # also today's auth-failure detail; never a token
 protonmcp http activity        # remote call counts; --ids also prints message ids; never a body
+protonmcp http filing reset    # clear a stuck remote filing pause or broken counter; local only
 ```
 
 `token rotate` and `token show` copy the token and then stay running
@@ -257,8 +258,13 @@ Touch ID: `Grok Bot has filed 300 messages today. Allow 300 more?`
 Approval raises the day's allowance by 300, and the same prompt
 repeats at 600, 900, and so on. A decline or timeout pauses remote
 move and label until local midnight; those calls then return an error
-that says so. If the pause cannot be saved, remote filing stays
-refused for the rest of the process and after a restart.
+that says so. A deny writes `http-filing.paused-until` and, if the
+atomic counter save fails, updates the existing `http-filing.json` in
+place. If the counter cannot be confirmed after a restart, remote move
+and label stay refused. A persist failure writes `http-filing.broken`.
+Recovery is a deliberate local action: run `protonmcp http filing reset`
+on this Mac, or delete those marker files by hand. There is no remote
+tool for that reset.
 
 If you add `labels_create`, `labels_update`, `folders_create`, or
 `folders_update`, each still requires Touch ID, but one approval opens

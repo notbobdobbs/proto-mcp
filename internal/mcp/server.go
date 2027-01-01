@@ -251,12 +251,12 @@ func (s *Server) UseFilingGuard(fn func(context.Context, string, json.RawMessage
 func (s *Server) UseFilingCanon(fn func(string, json.RawMessage) json.RawMessage) {
 	s.ensureMiddleware().filingCanon = fn
 }
-func (s *Server) UseFilingCap(before func(context.Context, string) error, after func(string)) {
+func (s *Server) UseFilingCap(before func(context.Context, string) (uint64, error), after func(string)) {
 	m := s.ensureMiddleware()
 	m.filingBefore = before
 	m.filingAfter = after
 }
-func (s *Server) UseFilingRelease(fn func(string)) {
+func (s *Server) UseFilingRelease(fn func(uint64)) {
 	s.ensureMiddleware().filingRelease = fn
 }
 func (s *Server) UseCRUDWindow(hit func() bool, grant func()) {

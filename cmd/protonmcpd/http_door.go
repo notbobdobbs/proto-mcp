@@ -68,7 +68,7 @@ func startHTTPDoor(ctx context.Context, rt *serve.Runtime) *httpmcp.Service {
 			slog.Warn("remote filing counter persist failed", "err", err)
 		}
 	})
-	rt.MCPServer.UseFilingRelease(filing.Release)
+	rt.MCPServer.UseFilingRelease(filing.ReleaseCall)
 	window := httpmcp.NewCRUDWindow(nil)
 	rt.MCPServer.UseCRUDWindow(window.Hit, window.Grant)
 	rt.MCPServer.UseFilingFrom(func(tool string, args json.RawMessage) string {
