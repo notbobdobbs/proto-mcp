@@ -652,6 +652,28 @@ func helperScript(t *testing.T, body string) string {
 	return p
 }
 
+func TestHTTPFilingResetClearsBrokenAndPauseMarkers(t *testing.T) {
+	deps, _, _, _, _ := testDeps(t)
+	dir := filepath.Dir(deps.configPath)
+	broken := filepath.Join(dir, "http-filing.broken")
+	paused := filepath.Join(dir, "http-filing.paused-until")
+	if err := os.WriteFile(broken, []byte("broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paused, []byte("2027-01-01\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runHTTPWith(context.Background(), []string{"filing", "reset"}, deps); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(broken); !os.IsNotExist(err) {
+		t.Fatalf("broken marker still present: %v", err)
+	}
+	if _, err := os.Stat(paused); !os.IsNotExist(err) {
+		t.Fatalf("pause marker still present: %v", err)
+	}
+}
+
 func mustHex(t *testing.T, s secret.Secret) string {
 	t.Helper()
 	text, err := keystore.EncodeHTTPToken(s.Bytes())

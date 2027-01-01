@@ -119,7 +119,10 @@ and recoverable trash: `account_whoami`, `mail_list`, `mail_search`,
 `mail_draft_update`, `mail_send`, `mail_send_draft`, `mail_reply`,
 `mail_reply_all`, `mail_forward`, `mail_download_attachment`,
 `mail_trash`. Setting the list replaces that default. `mail_draft_delete`
-and `mail_delete_permanent` are not on it. `*` or `all`, a number below
+and `mail_delete_permanent` are not on it. HTTP `tools/list` returns
+only this effective list, never every registered tool. A listed name
+is still subject to policy and to the remote filing guards below.
+`*` or `all`, a number below
 0, `max_unlock_hours` above 24, or a rate above its hard ceiling makes
 the file unusable. A file that is group- or world-writable, or not
 owned by you, is unusable too. The daemon treats an unusable file as
@@ -144,6 +147,7 @@ protonmcp http disable         # writes enabled: false even if the file is broke
 protonmcp http status          # enabled, listen address, token present or absent, live sessions, unlock age, listening
 protonmcp http status --debug  # also today's auth-failure detail; never a token
 protonmcp http activity        # remote call counts; --ids also prints message ids; never a body
+protonmcp http filing reset    # clear a stuck remote filing pause or broken counter; local only
 ```
 
 `token rotate` and `token show` copy the token and then stay running
@@ -210,7 +214,78 @@ warn. They do not block, and the warning does not fail `doctor`.
 3. `protonmcp http token rotate`. The command puts the token on the clipboard and waits about 60 seconds, counting down. Ctrl-C clears it early. Paste it into the connector header `Authorization: Bearer <token>` before it clears. Universal Clipboard can copy it to your other Apple devices during that wait.
 4. `protonmcp http enable`. It refuses without a token. It warns if screen lock is off, and it still enables.
 5. Start Tailscale Funnel to `http://127.0.0.1:4765` and leave it on. Add that hostname to `allowed_hosts`. Scanners will hit the public name. The kill switch, when you need it, is the Tailscale admin console: disable Funnel, or disable the node.
-6. Leave `remote_tools` unset. The default includes `mail_download_attachment` and `mail_trash`. Adding `mail_draft_delete` means listing the default names plus that tool. Listing `mail_delete_permanent` does not enable it.
+6. Leave `remote_tools` unset. The default includes `mail_download_attachment` and `mail_trash`. Adding `mail_draft_delete` means listing the default names plus that tool. Listing `mail_delete_permanent` does not enable it. Filing tools (`mail_move`, `mail_label`, `mail_mark_read`, `mail_mark_unread`, `labels_create`, `labels_update`, `folders_create`, `folders_update`) stay off until you add them.
+
+### Remote filing
+
+These rules apply only to the HTTP door. Local stdio and the Unix
+socket keep the previous `mail_move` / `mail_label` / label-and-folder
+behavior, including a Touch ID prompt on each distinct call.
+
+If you add `mail_move` to `remote_tools`, a remote call may send a
+mirrored message to Inbox or Archive (the names `inbox` and `archive`
+in any case, or Proton IDs `0` and `6`) or to a user folder whose ID
+is in the local mirror. Any purely numeric destination other than `0`
+and `6` is treated as a Proton system ID and refused, including `15`,
+`16`, `20`, `40`, and `99`. Trash, Spam, Sent, Drafts, All Mail, Outbox,
+Scheduled, Snoozed, Starred, and every other system folder are refused
+by name and by ID. The message must already be in the mirror; otherwise
+the call tells you to run `mail_sync` first. A message currently in
+Spam or Trash cannot be moved remotely. The handler repeats that Spam,
+Trash, and destination check on the same mirror row immediately before
+the Proton call.
+
+If you add `mail_label`, a remote call may add or remove a user label
+whose ID is in the mirror, or the Starred system label (ID `10`, or
+the name `starred` in any case). Every other system label is refused,
+including any purely numeric ID other than `10`. The same Spam, Trash,
+and mirror-missing refusals apply, and the handler repeats them on the
+mirror row it is about to label.
+
+Remote `mail_move` and `mail_label` do not raise a Touch ID prompt on
+each call after those guards pass. The daemon keeps a daily count of
+successful remote move and label calls in
+`~/Library/Application Support/protonmcp/http-filing.json` (mode
+`0600`), with a sibling `http-filing.json.created` marker. The first
+creation of that file starts the day at zero. After that, a missing,
+unreadable, or corrupt counter file refuses remote move and label; it
+does not start a fresh day, and it does not clear a pause. The count
+resets at local midnight. `mail_mark_read` and `mail_mark_unread` do
+not add to it. Each allowed call reserves a slot before the Proton
+request, so concurrent callers cannot pass the daily cap. When the
+count reaches 300, the next call posts a Mac notification and asks
+Touch ID: `Grok Bot has filed 300 messages today. Allow 300 more?`
+Approval raises the day's allowance by 300, and the same prompt
+repeats at 600, 900, and so on. A decline or timeout pauses remote
+move and label until local midnight; those calls then return an error
+that says so. A deny writes `http-filing.paused-until` and, if the
+atomic counter save fails, updates the existing `http-filing.json` in
+place. If the counter cannot be confirmed after a restart, remote move
+and label stay refused. A persist failure writes `http-filing.broken`.
+Recovery is a deliberate local action: run `protonmcp http filing reset`
+on this Mac. Deleting only a marker file does not lift a pause, because
+the counter file can still say paused or broken. The reset takes effect
+after a daemon restart. There is no remote tool for that reset. Before
+every remote move or label, and at daemon start, the daemon checks that
+it can still persist the filing state: either by writing in the filing
+state directory, or by updating an existing `http-filing.json` in place
+when that file is writable. If neither is possible, remote move and
+label are refused.
+
+If you add `labels_create`, `labels_update`, `folders_create`, or
+`folders_update`, each still requires Touch ID, but one approval opens
+a 5-minute window that covers any of those four calls, not only a
+repeat of the same arguments. Updates refuse unknown IDs and system
+IDs. `folders_create` and `folders_update` accept an empty `parent_id`
+or a user folder that is already in the mirror. `labels_create` and
+`labels_update` accept an empty `parent_id` or a user label that is
+already in the mirror.
+
+Every successful remote `mail_move`, `mail_label`, `labels_create`,
+`labels_update`, `folders_create`, and `folders_update` also appends a
+row to `audit.log` with the tool, message or label id, source folder
+or label, destination, and timestamp. Those rows do not include
+message bodies or addresses.
 
 Funnel stays on. That is an accepted risk. The controls are the token, the auth-failure limit, the per-minute and daily caps, and the audit log. Do not point the tunnel at the Unix socket. Cloudflare Tunnel and ngrok can read the token and the mail because they terminate TLS; do not use them. Tailscale Funnel ends TLS on your Mac.
 

@@ -107,6 +107,30 @@ type Middleware struct {
 	remoteAllow func(tool string) bool
 	readCap     func(tool string) error
 	trashGuard  func(context.Context, json.RawMessage) error
+
+	// filingGuard refuses a remote mail_move, mail_label, or
+	// label/folder CRUD call before approval. Nil denies those
+	// HTTP tools. Unix and stdio never call it.
+	filingGuard func(context.Context, string, json.RawMessage) error
+	// filingCanon rewrites HTTP filing args after the guard, so
+	// mixed-case inbox/archive/starred reach the handler in the
+	// form it already understands. Nil leaves args unchanged.
+	filingCanon func(string, json.RawMessage) json.RawMessage
+	// filingBefore runs after the guard for remote mail_move and
+	// mail_label. It may raise the daily-cap Touch ID prompt.
+	// A nil hook denies those HTTP tools.
+	filingBefore  func(context.Context, string) (uint64, error)
+	filingAfter   func(string)
+	filingRelease func(uint64)
+	// crudHit / crudGrant implement the HTTP 5-minute window that
+	// covers any of the four label/folder create and update calls.
+	crudHit   func() bool
+	crudGrant func()
+	// filingAudit appends the remote filing row after a successful
+	// guarded call. Nil skips the extra row; the normal audit row
+	// is still written.
+	filingAudit func(tool string, args json.RawMessage, result *ToolResult)
+	filingFrom  func(tool string, args json.RawMessage) string
 }
 
 // httpReadTools consume the daily remote read cap. Keep this in step
@@ -169,6 +193,9 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 		approvalSource string
 		snapshot       any // Tool.PromptSnapshot state, passed to the handler
 		started        = time.Now()
+		filingFrom     string
+		filingReserved bool
+		filingToken    uint64
 	)
 
 	// SECURITY D20 — a caller stashed on the context is
@@ -258,6 +285,10 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 
 	defer func() {
 		if r := recover(); r != nil {
+			if filingReserved && m.filingRelease != nil {
+				m.filingRelease(filingToken)
+				filingReserved = false
+			}
 			outcome = audit.OutcomeError
 			errMsg = fmt.Sprintf("handler panic: %v", r)
 			logger.Warn("tool handler panicked",
@@ -363,8 +394,58 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 		}
 	}
 
+	httpFiling := callerInfo.Transport == caller.TransportHTTP && isRemoteFilingTool(t.Name)
+	httpCRUD := callerInfo.Transport == caller.TransportHTTP && isRemoteCRUDTool(t.Name)
+	if httpFiling || httpCRUD {
+		if m.filingGuard == nil {
+			outcome = audit.OutcomeDenied
+			errMsg = t.Name + " refused: the remote filing check is not configured"
+			return ErrorResult("%s", errMsg), nil
+		}
+		if err := m.filingGuard(ctx, t.Name, args); err != nil {
+			outcome = audit.OutcomeDenied
+			errMsg = err.Error()
+			return ErrorResult("%s", err.Error()), nil
+		}
+		if m.filingCanon != nil {
+			args = m.filingCanon(t.Name, args)
+		}
+		if m.filingFrom != nil {
+			filingFrom = m.filingFrom(t.Name, args)
+		}
+	}
+	if httpFiling {
+		if m.filingBefore == nil {
+			outcome = audit.OutcomeDenied
+			errMsg = t.Name + " refused: the remote filing counter is not configured"
+			return ErrorResult("%s", errMsg), nil
+		}
+		token, err := m.filingBefore(ctx, t.Name)
+		if err != nil {
+			outcome = audit.OutcomeDenied
+			errMsg = err.Error()
+			return ErrorResult("%s", err.Error()), nil
+		}
+		filingReserved = true
+		filingToken = token
+		// Guards and the daily counter have passed. Remote
+		// mail_move and mail_label skip the per-call Touch ID
+		// prompt; the daily cap is the remaining approval.
+		if decision == policy.DecisionPrompt {
+			decision = policy.DecisionAllow
+		}
+	}
+	if httpCRUD && m.crudHit != nil && m.crudHit() && decision == policy.DecisionPrompt {
+		decision = policy.DecisionAllow
+		approvalSource = approval.SourceCached
+	}
+
 	switch decision {
 	case policy.DecisionDeny:
+		if filingReserved && m.filingRelease != nil {
+			m.filingRelease(filingToken)
+			filingReserved = false
+		}
 		outcome = audit.OutcomeDenied
 		errMsg = "policy denied"
 		return ErrorResult("tool %s denied by policy", t.Name), nil
@@ -414,21 +495,30 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 			return ErrorResult("approval failed: %v", perr), nil
 		}
 		approvalSource = src
+		if httpCRUD && m.crudGrant != nil {
+			m.crudGrant()
+		}
 	case policy.DecisionAllow:
-		approvalSource = "policy"
+		if approvalSource == "" {
+			approvalSource = "policy"
+		}
 	}
 
 	// Handler.
 	res, herr := t.Handler(Context{
 		Std: ctx,
 		Caller: CallerInfo{
-			PID:    callerInfo.PID,
-			UID:    callerInfo.UID,
-			Binary: callerInfo.Binary,
+			PID:       callerInfo.PID,
+			UID:       callerInfo.UID,
+			Binary:    callerInfo.Binary,
+			Transport: callerInfo.Transport,
 		},
 		Snapshot: snapshot,
 	}, args)
 	if herr != nil {
+		if filingReserved && m.filingRelease != nil {
+			m.filingRelease(filingToken)
+		}
 		var jr *Error
 		if errors.As(herr, &jr) {
 			outcome = audit.OutcomeError
@@ -441,6 +531,9 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 		return ErrorResult("%s failed: %v", t.Name, herr), nil
 	}
 	if res == nil {
+		if filingReserved && m.filingRelease != nil {
+			m.filingRelease(filingToken)
+		}
 		outcome = audit.OutcomeError
 		errMsg = "tool returned nil result with no error"
 		return nil, NewError(CodeInternalError,
@@ -449,6 +542,9 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 	if res.IsError {
 		// #128: handlers report failures (a refused send, a failed
 		// SendDraft) as ErrorResult(...), nil. That is not a success.
+		if filingReserved && m.filingRelease != nil {
+			m.filingRelease(filingToken)
+		}
 		outcome = audit.OutcomeError
 		errMsg = firstText(res)
 		if errMsg == "" {
@@ -457,7 +553,42 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 		return res, nil
 	}
 	outcome = audit.OutcomeOK
+	if httpFiling && m.filingAfter != nil {
+		m.filingAfter(t.Name)
+	}
+	if (httpFiling || httpCRUD) && m.filingAudit != nil {
+		auditArgs := args
+		if filingFrom != "" {
+			auditArgs = withFilingFrom(args, filingFrom)
+		}
+		m.filingAudit(t.Name, auditArgs, res)
+	}
 	return res, nil
+}
+
+func withFilingFrom(args json.RawMessage, from string) json.RawMessage {
+	var in map[string]any
+	if err := json.Unmarshal(args, &in); err != nil {
+		return args
+	}
+	in["_from"] = from
+	out, err := json.Marshal(in)
+	if err != nil {
+		return args
+	}
+	return out
+}
+
+func isRemoteFilingTool(name string) bool {
+	return name == "mail_move" || name == "mail_label"
+}
+
+func isRemoteCRUDTool(name string) bool {
+	switch name {
+	case "labels_create", "labels_update", "folders_create", "folders_update":
+		return true
+	}
+	return false
 }
 
 // firstText returns the first non-empty text content of res, for the

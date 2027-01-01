@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	gpa "github.com/ProtonMail/go-proton-api"
 
+	"github.com/just-an-oldsalt/proto-mcp/internal/httpmcp"
 	"github.com/just-an-oldsalt/proto-mcp/internal/mcp"
 	"github.com/just-an-oldsalt/proto-mcp/internal/store"
 )
@@ -149,6 +151,12 @@ func mailMove(deps Deps) mcp.Tool {
 					"mail_move: message_id and destination are required")
 			}
 
+			lookupID := in.MessageID
+			if ctx.Caller.Transport == "http" {
+				lookupID = strings.TrimSpace(in.MessageID)
+				in.MessageID = lookupID
+			}
+
 			destLabelID := in.Destination
 			destFriendly := in.Destination
 			if labelID, ok := systemFolderToLabelID[in.Destination]; ok {
@@ -159,10 +167,25 @@ func mailMove(deps Deps) mcp.Tool {
 
 			// Read current state from the mirror to find the source
 			// folder we need to unlabel. Falls back to no-unlabel if
-			// the row isn't there (sync hadn't run yet).
+			// the row isn't there (sync hadn't run yet). HTTP
+			// re-checks Spam/Trash and the destination allowlist on
+			// this same row immediately before the Proton call.
 			var sourceLabelID string
-			if m, err := deps.Store.GetMessage(ctx.Std, in.MessageID); err == nil {
-				if id, ok := systemFolderToLabelID[m.Folder]; ok {
+			m, err := deps.Store.GetMessage(ctx.Std, lookupID)
+			if ctx.Caller.Transport == "http" {
+				if err != nil {
+					return mcp.ErrorResult("mail_move refused: message_id is not in the local mirror; run mail_sync first"), nil
+				}
+				if refuse := httpmcp.RecheckMoveOnMessage(ctx.Std, deps.Store, m, in.Destination); refuse != nil {
+					return mcp.ErrorResult("%s", refuse.Error()), nil
+				}
+			}
+			if err == nil {
+				folder := m.Folder
+				if ctx.Caller.Transport == "http" {
+					folder = strings.ToLower(strings.TrimSpace(m.Folder))
+				}
+				if id, ok := systemFolderToLabelID[folder]; ok {
 					sourceLabelID = id
 				}
 			}
@@ -241,6 +264,16 @@ func mailLabel(deps Deps) mcp.Tool {
 			if in.MessageID == "" || in.LabelID == "" {
 				return nil, mcp.NewError(mcp.CodeInvalidParams,
 					"mail_label: message_id and label_id are required")
+			}
+			if ctx.Caller.Transport == "http" {
+				in.MessageID = strings.TrimSpace(in.MessageID)
+				m, err := deps.Store.GetMessage(ctx.Std, in.MessageID)
+				if err != nil {
+					return mcp.ErrorResult("mail_label refused: message_id is not in the local mirror; run mail_sync first"), nil
+				}
+				if refuse := httpmcp.RecheckLabelOnMessage(ctx.Std, deps.Store, m, in.LabelID); refuse != nil {
+					return mcp.ErrorResult("%s", refuse.Error()), nil
+				}
 			}
 			switch in.Action {
 			case "add":

@@ -90,6 +90,9 @@ it.
 - **Write authorization.** Every state-changing tool is deny-by-default
   in policy and fires a per-call Touch ID prompt showing the literal
   recipients and subject. `mail_send` has TTL 0 — every send re-prompts.
+  The HTTP door's filing tools, when listed, follow the remote filing
+  rules in [The remote door](#the-remote-door) instead of a prompt on
+  every `mail_move` or `mail_label`.
 - **Binary tampering.** Hardened-runtime, signed, notarized binaries
   plus a SHA-256 self-check that refuses to run a swapped binary.
 - **Log leakage.** Secrets are redacted; bodies are reduced to
@@ -100,6 +103,10 @@ it.
   that file without the key does not read.
 
 ## Out of scope — accepted risks
+
+- **Remote filing counter first-start after local deletion.** Deleting both `http-filing.json` and `http-filing.json.created` needs local write access on the Mac and looks like a first start.
+- **Proton-side change after the mirror re-check.** Remote `mail_move` and `mail_label` re-check the local mirror immediately before `LabelMessages`. A folder change on Proton between that read and the API call is outside this mirror-based design.
+- **Unpersisted filing pause after permissions are restored.** If a deny or broken state cannot be written to the marker or the counter file, remote filing stays refused while the state directory remains unwritable. If those permissions are later restored before a restart, the leftover readable counter file may not show the pause. That needs local filesystem tampering or a disk fault.
 
 - **Prompt injection from email content.** `mail_read` and
   `mail_read_thread` are allow-by-default, so a malicious message *can*
@@ -265,6 +272,34 @@ The socket's peer checks stay; they simply do not apply to HTTP.
   `mail_draft_delete` are not on the list, and adding a name cannot
   beat a policy `deny`. Sends still require Touch ID showing the real
   recipients, `ttl` 0. Filing stays off the default list.
+- **Remote filing, when you add it, is narrower than local filing.**
+  HTTP `tools/list` shows only the effective `remote_tools` list.
+  `mail_move` may target Inbox, Archive, or a mirrored user folder.
+  Any other purely numeric destination is treated as a system ID and
+  refused. System folders such as Trash, Spam, Sent, Drafts, and All
+  Mail are refused by name and by ID. `mail_label` may change mirrored
+  user labels or Starred. Messages in Spam or Trash, and message IDs
+  that are not in the mirror, are refused. The handler repeats those
+  checks on the mirror row immediately before the Proton call. After
+  those checks, remote move and label skip the per-call Touch ID
+  prompt. A persistent daily counter in `http-filing.json` (mode
+  `0600`, local midnight reset) asks Touch ID every 300 reserved
+  move-or-label calls, with a Mac notification. A missing or corrupt
+  counter file after first creation fails closed. Decline or timeout
+  pauses those two tools until local midnight. Label and folder
+  create/update still require Touch ID; one approval covers any of
+  those four calls for 5 minutes, and updates act only on mirrored
+  user labels and folders. `parent_id` must be empty or a mirrored
+  user label or folder of the matching type. Each of those remote
+  writes appends tool, id, from, to, and timestamp to `audit.log`,
+  without bodies or addresses. Local stdio is unchanged.
+  Residual risks: deleting both the counter file and its `.created`
+  marker needs local write access and looks like a first start. A
+  Proton-side folder change between the mirror re-check and
+  `LabelMessages` is outside the mirror-based design. A deny or
+  broken state that cannot be written anywhere, followed by restored
+  permissions before a restart, can leave a readable unpaused counter
+  file. That needs local filesystem tampering or a disk fault.
 - **The off-site kill switch is the Tailscale admin console.** Disable
   Funnel, or disable this Mac's node. That cuts the network when you
   are not at the Mac. The daemon may still be listening on loopback.

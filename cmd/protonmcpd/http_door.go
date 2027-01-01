@@ -12,6 +12,7 @@ import (
 	"github.com/just-an-oldsalt/proto-mcp/internal/caller"
 	"github.com/just-an-oldsalt/proto-mcp/internal/httpmcp"
 	"github.com/just-an-oldsalt/proto-mcp/internal/keystore"
+	"github.com/just-an-oldsalt/proto-mcp/internal/mcp"
 	"github.com/just-an-oldsalt/proto-mcp/internal/policy"
 	"github.com/just-an-oldsalt/proto-mcp/internal/serve"
 )
@@ -34,6 +35,52 @@ func startHTTPDoor(ctx context.Context, rt *serve.Runtime) *httpmcp.Service {
 	}
 	rt.MCPServer.UseTrashGuard(func(ctx context.Context, args json.RawMessage) error {
 		return httpmcp.TrashRefused(ctx, rt.Store, args)
+	})
+	rt.MCPServer.UseFilingGuard(func(ctx context.Context, tool string, args json.RawMessage) error {
+		return httpmcp.FilingRefused(ctx, rt.Store, tool, args)
+	})
+	rt.MCPServer.UseFilingCanon(httpmcp.CanonicalFilingArgs)
+	filingPath := ""
+	auditPath := ""
+	if dir, err := appSupportDir(); err == nil {
+		filingPath = filepath.Join(dir, "http-filing.json")
+		auditPath = filepath.Join(dir, "audit.log")
+	}
+	filing := httpmcp.NewFilingCap(filingPath, nil)
+	filing.Notify = httpmcp.OSNotify
+	if err := filing.CheckWritable(); err != nil {
+		slog.Warn("remote filing state is not writable", "err", err)
+	}
+	filing.Prompt = func(ctx context.Context, title, body string) error {
+		_, err := rt.Broker.Request(ctx, approval.Request{
+			Tool: "http_filing_cap",
+			Caller: caller.Caller{
+				Transport: caller.TransportHTTP,
+				Label:     svc.Label(),
+				PID:       0,
+				UID:       os.Getuid(),
+			},
+			Policy: policy.ToolPolicy{Decision: policy.DecisionPrompt, TTL: "0", Confirm: true},
+			Title:  title,
+			Body:   body,
+		})
+		return err
+	}
+	rt.MCPServer.UseFilingCap(filing.AuthorizeCall, func(tool string) {
+		if err := filing.RecordSuccess(tool); err != nil {
+			slog.Warn("remote filing counter persist failed", "err", err)
+		}
+	})
+	rt.MCPServer.UseFilingRelease(filing.ReleaseCall)
+	window := httpmcp.NewCRUDWindow(nil)
+	rt.MCPServer.UseCRUDWindow(window.Hit, window.Grant)
+	rt.MCPServer.UseFilingFrom(func(tool string, args json.RawMessage) string {
+		return httpmcp.FilingSource(rt.Store, tool, args)
+	})
+	rt.MCPServer.UseFilingAudit(func(tool string, args json.RawMessage, result *mcp.ToolResult) {
+		if err := httpmcp.RecordFilingAudit(auditPath, rt.Store, tool, args, result); err != nil {
+			slog.Warn("remote filing audit write failed", "err", err)
+		}
 	})
 	rt.MCPServer.UseHTTPUnlock(func(ctx context.Context) error {
 		return svc.Clock.Gate(ctx, svc.UnlockHours(), func(ctx context.Context) error {

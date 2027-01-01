@@ -814,3 +814,70 @@ func TestMiddlewareHTTPAuditWriteFailureRefusesTheTool(t *testing.T) {
 		t.Fatalf("unix calls = %d, responses %+v", unixCalls, resps)
 	}
 }
+
+func TestHTTPFilingPolicyDenyReleasesReservation(t *testing.T) {
+	w, _ := newTestAudit(t)
+	pol := newTestPolicy(t, "tools:\n  mail_move:\n    decision: deny\n")
+	srv := New(nil, WithPolicy(pol), WithAudit(w))
+	allowRemoteHooks(srv)
+	var reserved, released int
+	srv.UseFilingGuard(func(context.Context, string, json.RawMessage) error { return nil })
+	srv.UseFilingCap(func(context.Context, string) (uint64, error) {
+		reserved++
+		return 7, nil
+	}, func(string) {})
+	srv.UseFilingRelease(func(uint64) { released++ })
+	srv.Register(Tool{
+		Name:        "mail_move",
+		Description: "move",
+		InputSchema: json.RawMessage(`{"type":"object"}`),
+		Handler: func(Context, json.RawMessage) (*ToolResult, error) {
+			t.Fatal("denied mail_move ran the handler")
+			return StructuredResult(map[string]string{"ok": "yes"})
+		},
+	})
+	ctx := caller.WithCaller(context.Background(), caller.Caller{
+		Transport: caller.TransportHTTP, Label: "remote", PID: 0, UID: 501,
+	})
+	resps := serveAs(t, srv, ctx, toolCallLines("mail_move", `{"message_id":"msg-1","destination":"archive"}`)...)
+	text := resps[1]["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, "denied by policy") {
+		t.Fatalf("text = %q", text)
+	}
+	if reserved != 1 || released != 1 {
+		t.Fatalf("reserved %d released %d, want 1 and 1", reserved, released)
+	}
+}
+
+func TestHTTPFilingPanicReleasesReservation(t *testing.T) {
+	w, _ := newTestAudit(t)
+	pol := newTestPolicy(t, "tools:\n  mail_move:\n    decision: allow\n")
+	srv := New(nil, WithPolicy(pol), WithAudit(w))
+	allowRemoteHooks(srv)
+	var reserved, released int
+	srv.UseFilingGuard(func(context.Context, string, json.RawMessage) error { return nil })
+	srv.UseFilingCap(func(context.Context, string) (uint64, error) {
+		reserved++
+		return 7, nil
+	}, func(string) {})
+	srv.UseFilingRelease(func(uint64) { released++ })
+	srv.Register(Tool{
+		Name:        "mail_move",
+		Description: "move",
+		InputSchema: json.RawMessage(`{"type":"object"}`),
+		Handler: func(Context, json.RawMessage) (*ToolResult, error) {
+			panic("kaboom")
+		},
+	})
+	ctx := caller.WithCaller(context.Background(), caller.Caller{
+		Transport: caller.TransportHTTP, Label: "remote", PID: 0, UID: 501,
+	})
+	resps := serveAs(t, srv, ctx, toolCallLines("mail_move", `{"message_id":"msg-1","destination":"archive"}`)...)
+	text := resps[1]["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, "kaboom") {
+		t.Fatalf("text = %q", text)
+	}
+	if reserved != 1 || released != 1 {
+		t.Fatalf("reserved %d released %d, want 1 and 1", reserved, released)
+	}
+}

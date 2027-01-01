@@ -186,9 +186,10 @@ type Context struct {
 // struct rather than a type alias so internal/mcp/types.go doesn't
 // have to import internal/caller (the middleware file already does).
 type CallerInfo struct {
-	PID    int
-	UID    int
-	Binary string
+	PID       int
+	UID       int
+	Binary    string
+	Transport string
 }
 
 // Initialize / InitializeResult are the handshake message shapes per
