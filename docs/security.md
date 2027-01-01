@@ -149,7 +149,15 @@ it.
   non-exportable, and only `/usr/bin/codesign` is trusted to use it
   without a prompt. Anyone who can run `codesign` as you, or who can
   approve a Keychain prompt for another tool, is inside that boundary.
-  Release binaries still use Developer ID; this identity is local only.
+  The key's partition list is `apple:,codesign:`. `apple:` is required
+  for Apple-signed `/usr/bin/codesign`. Other Apple-signed tools in
+  that partition can still reach the key only after the `-T` ACL
+  prompt; they are not given silent access. During setup, the PKCS#12
+  wrapping passphrase is a random throwaway. `security import` takes
+  it with `-P`, so same-user processes can see that throwaway value
+  briefly. It is not the login password, and the p12 is deleted when
+  the setup script exits. Release binaries still use Developer ID;
+  this identity is local only.
 - **A local account already compromised.** Everything runs as your user.
   Malware already executing as you can read the Keychain (the login
   keychain is not sealed to this binary; see the item above), the

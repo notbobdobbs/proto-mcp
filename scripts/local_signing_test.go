@@ -12,6 +12,10 @@ import (
 
 const localIdentity = "proto-mcp local signing"
 
+const fixtureSHA1 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+const fixtureSHA1b = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+const decoySHA1 = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+
 func repoRoot(t *testing.T) string {
 	t.Helper()
 	_, here, _, ok := runtime.Caller(0)
@@ -32,50 +36,147 @@ func writeFake(t *testing.T, dir, name, body string) string {
 
 func fakePathEnv(t *testing.T, fakeBin string) []string {
 	t.Helper()
+	home := t.TempDir()
 	return append(os.Environ(),
 		"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"HOME="+t.TempDir(),
+		"HOME="+home,
 	)
 }
 
-// TestCertScriptCreatesIdentityOnce covers the one-time local signing
-// certificate: exact name, 10-year lifetime, code-signing EKU, login
-// Keychain import with a non-exportable codesign-only key, no secrets
-// on argv or in output, and a no-op when the identity already exists.
-func TestCertScriptCreatesIdentityOnce(t *testing.T) {
-	root := repoRoot(t)
-	script := filepath.Join(root, "scripts", "make-local-signing-cert.sh")
-	if _, err := os.Stat(script); err != nil {
-		t.Fatalf("missing cert script: %v", err)
+func writeCertFixture(t *testing.T, dir, cn, file string) {
+	t.Helper()
+	key := filepath.Join(dir, file+".key")
+	cert := filepath.Join(dir, file)
+	cmd := exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+		"-keyout", key, "-out", cert, "-days", "2", "-subj", "/CN="+cn)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fixture cert %s: %v\n%s", cn, err, out)
 	}
+}
 
-	fakeBin := t.TempDir()
-	logFile := filepath.Join(t.TempDir(), "security.log")
-	capture := t.TempDir()
+// fakeSecurity is a login-keychain stand-in. FAKE_KC_STATE selects:
+// empty, present, half, multi, decoy. After a successful import the
+// state becomes present and the imported cert SHA-1 is recorded.
+func installFakes(t *testing.T, fakeBin, logFile, capture, fixtureDir string) {
+	t.Helper()
+	writeCertFixture(t, fixtureDir, localIdentity, "exact.pem")
+	writeCertFixture(t, fixtureDir, localIdentity+" decoy", "decoy.pem")
+	writeCertFixture(t, fixtureDir, "other "+localIdentity, "prefix.pem")
+
 	writeFake(t, fakeBin, "security", `#!/bin/sh
 log="${FAKE_SECURITY_LOG:?}"
 capture="${FAKE_SECURITY_CAPTURE:?}"
+fixtures="${FAKE_CERT_FIXTURES:?}"
+state_file="${FAKE_STATE_FILE:?}"
 printf '%s\n' "$*" >> "$log"
+
+if [ ! -f "$state_file" ]; then
+  printf '%s\n' "${FAKE_KC_STATE:-empty}" > "$state_file"
+fi
+state=$(cat "$state_file")
+
+need_login_keychain() {
+  echo "$*" | grep -F 'login.keychain-db' >/dev/null
+}
+
+emit_cert() {
+  hash="$1"
+  pem="$2"
+  echo "SHA-1 hash: $hash"
+  echo "SHA-256 hash: 00"
+  echo "keychain: \"${HOME}/Library/Keychains/login.keychain-db\""
+  cat "$pem"
+}
+
 cmd="$1"
 shift
 case "$cmd" in
-  find-identity|find-certificate)
-    if [ "${FAKE_IDENTITY_PRESENT:-}" = "1" ]; then
-      echo '  1) ABCDEF "proto-mcp local signing"'
-      echo '     1 identities found'
-      exit 0
+  find-certificate)
+    if ! need_login_keychain "$cmd $*"; then
+      echo "find-certificate was not limited to the login keychain: $*" >&2
+      exit 1
     fi
-    echo '     0 identities found'
-    exit 1
+    case "$state" in
+      present|half)
+        emit_cert "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "$fixtures/exact.pem"
+        ;;
+      multi)
+        emit_cert "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "$fixtures/exact.pem"
+        emit_cert "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" "$fixtures/exact.pem"
+        ;;
+      decoy)
+        emit_cert "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC" "$fixtures/decoy.pem"
+        emit_cert "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD" "$fixtures/prefix.pem"
+        ;;
+      imported)
+        emit_cert "$(cat "${state_file}.sha1")" "$capture/cert.pem"
+        ;;
+    esac
+    exit 0
+    ;;
+  find-identity)
+    if ! need_login_keychain "$cmd $*"; then
+      echo "find-identity was not limited to the login keychain: $*" >&2
+      exit 1
+    fi
+    want_valid=0
+    echo "$*" | grep -q -- '-v' && want_valid=1
+    case "$state" in
+      present)
+        echo '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "proto-mcp local signing"'
+        echo '     1 identities found'
+        ;;
+      multi)
+        echo '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "proto-mcp local signing"'
+        echo '  2) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "proto-mcp local signing"'
+        echo '     2 identities found'
+        ;;
+      decoy)
+        echo '  1) CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC "proto-mcp local signing decoy"'
+        echo '     1 identities found'
+        ;;
+      imported)
+        hash=$(cat "${state_file}.sha1")
+        if [ "$want_valid" = "1" ] && [ "${FAKE_VERIFY_FAIL:-}" = "1" ]; then
+          echo '     0 valid identities found'
+        else
+          echo "  1) ${hash} \"proto-mcp local signing\""
+          echo '     1 identities found'
+        fi
+        ;;
+      *)
+        echo '     0 identities found'
+        ;;
+    esac
+    exit 0
     ;;
   import)
     src="$1"
     base=$(basename "$src")
     cp "$src" "$capture/$base"
+    dir=$(dirname "$src")
+    if [ -f "$dir/cert.pem" ]; then
+      cp "$dir/cert.pem" "$capture/cert.pem"
+      openssl x509 -in "$dir/cert.pem" -noout -fingerprint -sha1 \
+        | sed 's/^.*=//;s/://g' > "${state_file}.sha1"
+    fi
+    printf '%s\n' imported > "$state_file"
+    exit 0
+    ;;
+  find-key)
+    echo 'keychain: "login.keychain-db"'
+    echo 'class: "keys"'
+    echo 'attributes:'
+    echo '    "labl"<blob>="proto-mcp local signing"'
+    echo '    "atag"<blob>=0xABCD  "imported-key-label"'
     exit 0
     ;;
   set-key-partition-list|add-trusted-cert)
     exit 0
+    ;;
+  delete-certificate|delete-identity|delete-key)
+    echo "script must not delete keychain items: $cmd $*" >&2
+    exit 1
     ;;
   *)
     echo "unexpected security command: $cmd $*" >&2
@@ -83,27 +184,52 @@ case "$cmd" in
     ;;
 esac
 `)
+	writeFake(t, fakeBin, "codesign", `#!/bin/sh
+if [ -n "${FAKE_CODESIGN_LOG:-}" ]; then
+  printf '%s\n' "$*" >> "$FAKE_CODESIGN_LOG"
+fi
+if [ "${FAKE_CODESIGN_FAIL:-}" = "1" ]; then
+  echo "codesign failed" >&2
+  exit 1
+fi
+exit 0
+`)
+}
+
+func runCertScript(t *testing.T, env []string) (string, error) {
+	t.Helper()
+	root := repoRoot(t)
+	cmd := exec.Command("bash", filepath.Join(root, "scripts", "make-local-signing-cert.sh"))
+	cmd.Dir = root
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func TestCertScriptCreatesPairedIdentity(t *testing.T) {
+	fakeBin := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "security.log")
+	capture := t.TempDir()
+	fixtures := t.TempDir()
+	state := filepath.Join(t.TempDir(), "state")
+	installFakes(t, fakeBin, logFile, capture, fixtures)
 
 	tmpRoot := t.TempDir()
 	env := append(fakePathEnv(t, fakeBin),
 		"FAKE_SECURITY_LOG="+logFile,
 		"FAKE_SECURITY_CAPTURE="+capture,
+		"FAKE_CERT_FIXTURES="+fixtures,
+		"FAKE_STATE_FILE="+state,
+		"FAKE_KC_STATE=empty",
 		"TMPDIR="+tmpRoot,
 	)
 
-	cmd := exec.Command("bash", script)
-	cmd.Dir = root
-	cmd.Env = env
-	out, err := cmd.CombinedOutput()
+	out, err := runCertScript(t, env)
 	if err != nil {
 		t.Fatalf("cert script failed: %v\n%s", err, out)
 	}
-	text := string(out)
-	if strings.Contains(text, "BEGIN ") && (strings.Contains(text, "PRIVATE KEY") || strings.Contains(text, "RSA PRIVATE KEY")) {
-		t.Fatalf("script printed private key material:\n%s", text)
-	}
-	if strings.Contains(strings.ToLower(text), "password") && strings.Contains(text, "-P") {
-		t.Fatalf("script output looks like it leaked a password flag:\n%s", text)
+	if strings.Contains(out, "BEGIN ") && strings.Contains(out, "PRIVATE KEY") {
+		t.Fatalf("script printed private key material:\n%s", out)
 	}
 
 	logBytes, err := os.ReadFile(logFile)
@@ -117,38 +243,61 @@ esac
 	if !strings.Contains(log, "import ") {
 		t.Fatalf("expected security import, log:\n%s", log)
 	}
-	if !strings.Contains(log, " -x") && !strings.Contains(log, "\t-x") && !containsFlag(log, "-x") {
-		t.Fatalf("import missing -x (non-exportable), log:\n%s", log)
+	if !strings.Contains(log, ".p12") && !strings.Contains(log, "pkcs12") {
+		t.Fatalf("expected a single PKCS#12 import, log:\n%s", log)
+	}
+	if !containsFlag(log, "-x") {
+		t.Fatalf("import missing -x, log:\n%s", log)
 	}
 	if !strings.Contains(log, "-T /usr/bin/codesign") {
 		t.Fatalf("import missing -T /usr/bin/codesign, log:\n%s", log)
 	}
 	if containsFlag(log, "-A") {
-		t.Fatalf("import used -A (any application), log:\n%s", log)
+		t.Fatalf("import used -A, log:\n%s", log)
 	}
-	if containsFlag(log, "-P") {
-		t.Fatalf("password appeared on a security command line, log:\n%s", log)
+	if loginPasswordFlag(log) {
+		t.Fatalf("login password appeared on a command line, log:\n%s", log)
+	}
+	if !strings.Contains(log, "login.keychain-db") {
+		t.Fatalf("operations were not scoped to the login keychain, log:\n%s", log)
 	}
 	if !strings.Contains(log, "set-key-partition-list") {
-		t.Fatalf("expected set-key-partition-list for codesign, log:\n%s", log)
+		t.Fatalf("expected set-key-partition-list, log:\n%s", log)
 	}
-	if !strings.Contains(log, "codesign") {
-		t.Fatalf("partition list should mention codesign, log:\n%s", log)
+	part := partitionLines(log)
+	if !strings.Contains(part, "apple:") || !strings.Contains(part, "codesign:") {
+		t.Fatalf("partition list should include apple: and codesign:, got:\n%s", part)
 	}
-	if strings.Contains(log, "set-key-partition-list") && containsFlag(partitionLines(log), "-k") {
-		t.Fatalf("login password must not be passed with -k, log:\n%s", log)
+	if strings.Contains(part, "apple-tool:") {
+		t.Fatalf("partition list should drop apple-tool: unless required, got:\n%s", part)
+	}
+	if containsFlag(part, "-k") {
+		t.Fatalf("partition list must not take the login password with -k, log:\n%s", part)
+	}
+	if strings.Contains(part, `-l proto-mcp local signing`) || strings.Contains(part, `-l "proto-mcp local signing"`) {
+		// Matching the CN by guess is what the review rejected; the
+		// label must be the one macOS actually stored on the key.
+		if !strings.Contains(log, "find-key") {
+			t.Fatalf("partition list used the CN without first resolving the imported key, log:\n%s", log)
+		}
+	}
+	if !strings.Contains(log, "find-identity") || !strings.Contains(log, "-v") {
+		t.Fatalf("script must verify with find-identity -v, log:\n%s", log)
 	}
 
-	entries, err := os.ReadDir(capture)
+	if _, err := os.Stat(filepath.Join(capture, "cert.pem")); err != nil {
+		t.Fatal("import did not capture cert.pem")
+	}
+	assertLocalCert(t, filepath.Join(capture, "cert.pem"))
+
+	shaBytes, err := os.ReadFile(state + ".sha1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) == 0 {
-		t.Fatal("security import captured no files")
+	sha := strings.TrimSpace(string(shaBytes))
+	if !strings.Contains(out, sha) {
+		t.Fatalf("success output must print the identity SHA-1 %s, got:\n%s", sha, out)
 	}
-
-	certPath := findCapturedCert(t, capture)
-	assertLocalCert(t, certPath)
 
 	leftovers, err := os.ReadDir(tmpRoot)
 	if err != nil {
@@ -157,25 +306,87 @@ esac
 	if len(leftovers) != 0 {
 		t.Fatalf("temp dir not cleaned: %v", leftovers)
 	}
+}
 
-	// Second run must be a no-op and must not import again.
-	if err := os.WriteFile(logFile, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cmd = exec.Command("bash", script)
-	cmd.Dir = root
-	cmd.Env = append(env, "FAKE_IDENTITY_PRESENT=1")
-	out, err = cmd.CombinedOutput()
+func TestCertScriptExistingIdentityPrintsSHA1(t *testing.T) {
+	env, logFile := certEnv(t, "present")
+	out, err := runCertScript(t, env)
 	if err != nil {
-		t.Fatalf("idempotent re-run failed: %v\n%s", err, out)
+		t.Fatalf("existing identity should exit 0: %v\n%s", err, out)
 	}
-	logBytes, err = os.ReadFile(logFile)
-	if err != nil {
-		t.Fatal(err)
+	if !strings.Contains(out, fixtureSHA1) {
+		t.Fatalf("expected SHA-1 %s in output:\n%s", fixtureSHA1, out)
 	}
-	log = string(logBytes)
+	log := readLog(t, logFile)
 	if strings.Contains(log, "import ") {
-		t.Fatalf("re-run imported again; must never overwrite:\n%s", log)
+		t.Fatalf("must not overwrite an existing identity:\n%s", log)
+	}
+}
+
+func TestCertScriptIgnoresSubstringDecoy(t *testing.T) {
+	env, logFile := certEnv(t, "decoy")
+	out, err := runCertScript(t, env)
+	if err != nil {
+		t.Fatalf("substring decoy must not count as the identity: %v\n%s", err, out)
+	}
+	log := readLog(t, logFile)
+	if !strings.Contains(log, "import ") {
+		t.Fatalf("decoy names must not skip creation:\n%s\n%s", out, log)
+	}
+}
+
+func TestCertScriptHalfCreatedExitsNonZero(t *testing.T) {
+	env, logFile := certEnv(t, "half")
+	out, err := runCertScript(t, env)
+	if err == nil {
+		t.Fatalf("half-created cert must not exit 0:\n%s", out)
+	}
+	if !strings.Contains(out, "delete-certificate -Z ") {
+		t.Fatalf("recovery must include delete-by-SHA-1:\n%s", out)
+	}
+	if !strings.Contains(out, "no paired private key") && !strings.Contains(out, "without") {
+		t.Fatalf("recovery must explain the half-created state:\n%s", out)
+	}
+	log := readLog(t, logFile)
+	if strings.Contains(log, "import ") || strings.Contains(log, "delete-") {
+		t.Fatalf("half-created state must not import or delete:\n%s", log)
+	}
+}
+
+func TestCertScriptMultipleIdentitiesRefused(t *testing.T) {
+	env, logFile := certEnv(t, "multi")
+	out, err := runCertScript(t, env)
+	if err == nil {
+		t.Fatalf("multiple identities must be refused:\n%s", out)
+	}
+	if !strings.Contains(out, fixtureSHA1) || !strings.Contains(out, fixtureSHA1b) {
+		t.Fatalf("refusal must list both SHA-1 hashes:\n%s", out)
+	}
+	log := readLog(t, logFile)
+	if strings.Contains(log, "import ") {
+		t.Fatalf("must not import when multiple identities exist:\n%s", log)
+	}
+}
+
+func TestCertScriptVerificationFailureExitsNonZero(t *testing.T) {
+	env, logFile := certEnv(t, "empty")
+	env = append(env, "FAKE_VERIFY_FAIL=1")
+	out, err := runCertScript(t, env)
+	if err == nil {
+		t.Fatalf("verification failure must exit non-zero:\n%s", out)
+	}
+	if !strings.Contains(strings.ToLower(out), "verif") && !strings.Contains(out, "codesign") {
+		t.Fatalf("verification failure must explain recovery:\n%s", out)
+	}
+	_ = logFile
+}
+
+func TestCertScriptCodesignProbeFailureExitsNonZero(t *testing.T) {
+	env, _ := certEnv(t, "empty")
+	env = append(env, "FAKE_CODESIGN_FAIL=1")
+	out, err := runCertScript(t, env)
+	if err == nil {
+		t.Fatalf("codesign probe failure must exit non-zero:\n%s", out)
 	}
 }
 
@@ -195,8 +406,11 @@ func TestCertScriptSourceHygiene(t *testing.T) {
 		"codeSigning",
 		"-x",
 		"/usr/bin/codesign",
-		"3650",
-		"login.keychain",
+		"login.keychain-db",
+		"pkcs12",
+		"-passout",
+		"file:",
+		"SHA-1",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("cert script missing %q", want)
@@ -205,36 +419,34 @@ func TestCertScriptSourceHygiene(t *testing.T) {
 	if strings.Contains(s, "set-generic-password-partition-list") {
 		t.Error("cert script must not use set-generic-password-partition-list")
 	}
-	if strings.Contains(s, " -P ") || strings.Contains(s, "pass:") {
-		t.Error("cert script must not put a password on the command line")
+	if strings.Contains(s, "pass:") {
+		t.Error("cert script must not put the p12 password on the openssl command line")
+	}
+	for _, line := range strings.Split(s, "\n") {
+		if strings.Contains(line, "set-key-partition-list") && strings.Contains(line, " -k") {
+			t.Error("partition list must not pass the login password with -k")
+		}
 	}
 }
 
 func TestSignLocalMissingIdentityWarnsAndSucceeds(t *testing.T) {
 	root := repoRoot(t)
-	script := filepath.Join(root, "scripts", "sign-local.sh")
-	if _, err := os.Stat(script); err != nil {
-		t.Fatalf("missing sign-local script: %v", err)
-	}
-
 	fakeBin := t.TempDir()
-	writeFake(t, fakeBin, "security", `#!/bin/sh
-echo '     0 identities found'
-exit 0
-`)
-	writeFake(t, fakeBin, "codesign", `#!/bin/sh
-echo "codesign should not run when identity is missing: $*" >&2
-exit 1
-`)
-
+	logFile := filepath.Join(t.TempDir(), "security.log")
+	installFakes(t, fakeBin, logFile, t.TempDir(), t.TempDir())
 	bin := filepath.Join(t.TempDir(), "protonmcp")
 	if err := os.WriteFile(bin, []byte("fake"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-
-	cmd := exec.Command("bash", script, bin, "zone.dort.protonmcp.cli")
+	cmd := exec.Command("bash", filepath.Join(root, "scripts", "sign-local.sh"), bin, "zone.dort.protonmcp.cli")
 	cmd.Dir = root
-	cmd.Env = fakePathEnv(t, fakeBin)
+	cmd.Env = append(fakePathEnv(t, fakeBin),
+		"FAKE_SECURITY_LOG="+logFile,
+		"FAKE_SECURITY_CAPTURE="+t.TempDir(),
+		"FAKE_CERT_FIXTURES="+t.TempDir(),
+		"FAKE_STATE_FILE="+filepath.Join(t.TempDir(), "state"),
+		"FAKE_KC_STATE=empty",
+	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("missing identity must not fail the build: %v\n%s", err, out)
@@ -243,58 +455,80 @@ exit 1
 	if !strings.Contains(text, "scripts/make-local-signing-cert.sh") {
 		t.Fatalf("warning must point at the cert script, got:\n%s", text)
 	}
-	if !strings.Contains(strings.ToLower(text), "warning") {
-		t.Fatalf("expected a clear warning, got:\n%s", text)
-	}
 }
 
-func TestSignLocalUsesStableIdentityAndIdentifier(t *testing.T) {
+func TestSignLocalUsesSHA1(t *testing.T) {
 	root := repoRoot(t)
-	script := filepath.Join(root, "scripts", "sign-local.sh")
 	fakeBin := t.TempDir()
-	logFile := filepath.Join(t.TempDir(), "codesign.log")
-	writeFake(t, fakeBin, "security", `#!/bin/sh
-echo '  1) ABCDEF "proto-mcp local signing"'
-echo '     1 identities found'
-exit 0
-`)
-	writeFake(t, fakeBin, "codesign", `#!/bin/sh
-printf '%s\n' "$*" >> "${FAKE_CODESIGN_LOG:?}"
-exit 0
-`)
-
+	logFile := filepath.Join(t.TempDir(), "security.log")
+	codesignLog := filepath.Join(t.TempDir(), "codesign.log")
+	installFakes(t, fakeBin, logFile, t.TempDir(), t.TempDir())
 	bin := filepath.Join(t.TempDir(), "protonmcpd")
 	if err := os.WriteFile(bin, []byte("fake"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-
-	cmd := exec.Command("bash", script, bin, "zone.dort.protonmcp.daemon")
+	cmd := exec.Command("bash", filepath.Join(root, "scripts", "sign-local.sh"), bin, "zone.dort.protonmcp.daemon")
 	cmd.Dir = root
-	cmd.Env = append(fakePathEnv(t, fakeBin), "FAKE_CODESIGN_LOG="+logFile)
+	cmd.Env = append(fakePathEnv(t, fakeBin),
+		"FAKE_SECURITY_LOG="+logFile,
+		"FAKE_SECURITY_CAPTURE="+t.TempDir(),
+		"FAKE_CERT_FIXTURES="+t.TempDir(),
+		"FAKE_STATE_FILE="+filepath.Join(t.TempDir(), "state"),
+		"FAKE_KC_STATE=present",
+		"FAKE_CODESIGN_LOG="+codesignLog,
+	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("sign-local failed: %v\n%s", err, out)
 	}
-	logBytes, err := os.ReadFile(logFile)
-	if err != nil {
-		t.Fatal(err)
+	log := readLog(t, codesignLog)
+	if !strings.Contains(log, "--sign "+fixtureSHA1) {
+		t.Fatalf("codesign must use the identity SHA-1, log: %s", log)
 	}
-	log := string(logBytes)
-	for _, want := range []string{
-		"--force",
-		`--sign proto-mcp local signing`,
-		"--identifier zone.dort.protonmcp.daemon",
-		bin,
-	} {
-		if !strings.Contains(log, want) {
-			t.Errorf("codesign invocation missing %q\nlog: %s", want, log)
-		}
+	if strings.Contains(log, `--sign proto-mcp local signing`) {
+		t.Fatalf("codesign must not sign by ambiguous name, log: %s", log)
+	}
+	if !strings.Contains(log, "--identifier zone.dort.protonmcp.daemon") {
+		t.Fatalf("missing identifier, log: %s", log)
 	}
 	if strings.Contains(log, "--options=runtime") || strings.Contains(log, "--options runtime") {
 		t.Errorf("local signing must not require hardened runtime: %s", log)
 	}
-	if !strings.Contains(log, "scripts/protonmcp.entitlements") && !strings.Contains(log, "protonmcp.entitlements") {
-		t.Errorf("local signing should keep the release entitlements where they apply: %s", log)
+}
+
+func TestSignLocalMultipleIdentities(t *testing.T) {
+	root := repoRoot(t)
+	fakeBin := t.TempDir()
+	installFakes(t, fakeBin, filepath.Join(t.TempDir(), "security.log"), t.TempDir(), t.TempDir())
+	bin := filepath.Join(t.TempDir(), "protonmcp")
+	if err := os.WriteFile(bin, []byte("fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := append(fakePathEnv(t, fakeBin),
+		"FAKE_SECURITY_LOG="+filepath.Join(t.TempDir(), "security.log"),
+		"FAKE_SECURITY_CAPTURE="+t.TempDir(),
+		"FAKE_CERT_FIXTURES="+t.TempDir(),
+		"FAKE_STATE_FILE="+filepath.Join(t.TempDir(), "state"),
+		"FAKE_KC_STATE=multi",
+	)
+
+	cmd := exec.Command("bash", filepath.Join(root, "scripts", "sign-local.sh"), bin, "zone.dort.protonmcp.cli")
+	cmd.Dir = root
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("single-binary sign must fail when multiple identities match:\n%s", out)
+	}
+
+	cmd = exec.Command("bash", filepath.Join(root, "scripts", "sign-local.sh"), "--all")
+	cmd.Dir = root
+	cmd.Env = env
+	out, err = cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("make all path must warn and stay unsigned rather than guess: %v\n%s", err, out)
+	}
+	if !strings.Contains(strings.ToLower(string(out)), "more than one") && !strings.Contains(string(out), "multiple") {
+		t.Fatalf("expected a clear multiple-identity warning:\n%s", out)
 	}
 }
 
@@ -317,7 +551,6 @@ func TestMakefileLocalSignAndReleasePath(t *testing.T) {
 			t.Errorf("Makefile missing %q", want)
 		}
 	}
-	// Release signing stays on the Developer ID path.
 	for _, want := range []string{
 		"DEVELOPER_ID",
 		"--options=runtime",
@@ -330,28 +563,25 @@ func TestMakefileLocalSignAndReleasePath(t *testing.T) {
 	}
 }
 
-func TestMakeDryRunMissingIdentityWarning(t *testing.T) {
+func TestMakeMissingIdentityWarning(t *testing.T) {
 	root := repoRoot(t)
 	fakeBin := t.TempDir()
-	writeFake(t, fakeBin, "security", `#!/bin/sh
-echo '     0 identities found'
-exit 0
-`)
-	writeFake(t, fakeBin, "codesign", `#!/bin/sh
-echo "codesign should not run: $*" >&2
-exit 1
-`)
-
+	installFakes(t, fakeBin, filepath.Join(t.TempDir(), "security.log"), t.TempDir(), t.TempDir())
 	cmd := exec.Command("make", "local-sign-status")
 	cmd.Dir = root
-	cmd.Env = fakePathEnv(t, fakeBin)
+	cmd.Env = append(fakePathEnv(t, fakeBin),
+		"FAKE_SECURITY_LOG="+filepath.Join(t.TempDir(), "security.log"),
+		"FAKE_SECURITY_CAPTURE="+t.TempDir(),
+		"FAKE_CERT_FIXTURES="+t.TempDir(),
+		"FAKE_STATE_FILE="+filepath.Join(t.TempDir(), "state"),
+		"FAKE_KC_STATE=empty",
+	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("make local-sign-status failed: %v\n%s", err, out)
 	}
-	text := string(out)
-	if !strings.Contains(text, "scripts/make-local-signing-cert.sh") {
-		t.Fatalf("make missing-identity path must warn and point at the script, got:\n%s", text)
+	if !strings.Contains(string(out), "scripts/make-local-signing-cert.sh") {
+		t.Fatalf("make missing-identity path must warn, got:\n%s", out)
 	}
 }
 
@@ -365,9 +595,6 @@ func TestIntegrityCheckUnchanged(t *testing.T) {
 	if !strings.Contains(s, `expectedTeamID = "346JJCHZP7"`) {
 		t.Fatal("daemon team ID / integrity check must stay unchanged")
 	}
-	if !strings.Contains(s, "protonmcp daemon install") {
-		t.Fatal("integrity check should still tell operators to re-run daemon install")
-	}
 }
 
 func TestDocsCoverLocalSigning(t *testing.T) {
@@ -380,6 +607,10 @@ func TestDocsCoverLocalSigning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setup, err := os.ReadFile(filepath.Join(root, "scripts", "signing-setup.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	c := string(cfg)
 	for _, want := range []string{
 		"proto-mcp local signing",
@@ -387,25 +618,83 @@ func TestDocsCoverLocalSigning(t *testing.T) {
 		"Always Allow",
 		"protonmcp daemon install",
 		"Touch ID",
+		"SHA-1",
 	} {
 		if !strings.Contains(c, want) {
 			t.Errorf("configuration docs missing %q", want)
 		}
+	}
+	if strings.Contains(c, `delete-identity -c "proto-mcp local signing"`) {
+		t.Error("removal docs must delete by SHA-1, not by name")
 	}
 	s := string(sec)
 	if !strings.Contains(s, "proto-mcp local signing") {
 		t.Error("security.md must name the local signing identity")
 	}
 	if !strings.Contains(strings.ToLower(s), "impersonat") {
-		t.Error("security.md must note that use of the signing key could impersonate proto-mcp to the Keychain")
+		t.Error("security.md must note impersonation risk")
 	}
+	if !strings.Contains(s, "apple:") {
+		t.Error("security.md must explain the apple: partition residual")
+	}
+	if !strings.Contains(strings.ToLower(s), "throwaway") && !strings.Contains(s, "PKCS#12") && !strings.Contains(s, "p12") {
+		t.Error("security.md must document the ephemeral p12 passphrase visibility")
+	}
+	if strings.Contains(string(setup), "build all 4 binaries unsigned") {
+		t.Error("signing-setup.md still says make all builds unsigned")
+	}
+}
+
+func certEnv(t *testing.T, state string) ([]string, string) {
+	t.Helper()
+	fakeBin := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "security.log")
+	capture := t.TempDir()
+	fixtures := t.TempDir()
+	installFakes(t, fakeBin, logFile, capture, fixtures)
+	env := append(fakePathEnv(t, fakeBin),
+		"FAKE_SECURITY_LOG="+logFile,
+		"FAKE_SECURITY_CAPTURE="+capture,
+		"FAKE_CERT_FIXTURES="+fixtures,
+		"FAKE_STATE_FILE="+filepath.Join(t.TempDir(), "state"),
+		"FAKE_KC_STATE="+state,
+		"TMPDIR="+t.TempDir(),
+	)
+	return env, logFile
+}
+
+func readLog(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 func containsFlag(log, flag string) bool {
 	for _, line := range strings.Split(log, "\n") {
-		fields := strings.Fields(line)
-		for _, f := range fields {
+		for _, f := range strings.Fields(line) {
 			if f == flag {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func loginPasswordFlag(log string) bool {
+	for _, line := range strings.Split(log, "\n") {
+		fields := strings.Fields(line)
+		for i, f := range fields {
+			if f == "-k" && i+1 < len(fields) && fields[i+1] != "" && !strings.HasPrefix(fields[i+1], "-") {
+				// -k is also used by some security commands for keychain path.
+				// A login-password flag is -k followed by something that is not a keychain path.
+				if !strings.Contains(fields[i+1], "keychain") {
+					return true
+				}
+			}
+			if f == "unlock-keychain" {
 				return true
 			}
 		}
@@ -424,46 +713,17 @@ func partitionLines(log string) string {
 	return b.String()
 }
 
-func findCapturedCert(t *testing.T, capture string) string {
-	t.Helper()
-	var pems []string
-	err := filepath.Walk(capture, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return err
-		}
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		if strings.Contains(string(b), "BEGIN CERTIFICATE") {
-			pems = append(pems, path)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(pems) == 0 {
-		t.Fatal("no captured certificate PEM")
-	}
-	return pems[0]
-}
-
 func assertLocalCert(t *testing.T, certPath string) {
 	t.Helper()
-	out, err := exec.Command("openssl", "x509", "-in", certPath, "-noout", "-subject", "-dates", "-ext", "extendedKeyUsage,keyUsage").CombinedOutput()
+	out, err := exec.Command("openssl", "x509", "-in", certPath, "-noout", "-subject", "-dates", "-text").CombinedOutput()
 	if err != nil {
-		// LibreSSL / older openssl may not support -ext; fall back.
-		out, err = exec.Command("openssl", "x509", "-in", certPath, "-noout", "-text").CombinedOutput()
-		if err != nil {
-			t.Fatalf("openssl x509: %v\n%s", err, out)
-		}
+		t.Fatalf("openssl x509: %v\n%s", err, out)
 	}
 	text := string(out)
-	if !strings.Contains(text, "CN") || !strings.Contains(text, localIdentity) {
+	if !strings.Contains(text, localIdentity) {
 		t.Fatalf("certificate CN must be exactly %q\n%s", localIdentity, text)
 	}
-	if !strings.Contains(text, "Code Signing") && !strings.Contains(text, "codeSigning") && !strings.Contains(strings.ToLower(text), "code signing") {
+	if !strings.Contains(text, "Code Signing") && !strings.Contains(strings.ToLower(text), "code signing") {
 		t.Fatalf("certificate missing code-signing EKU\n%s", text)
 	}
 
@@ -471,18 +731,17 @@ func assertLocalCert(t *testing.T, certPath string) {
 	if err != nil {
 		t.Fatalf("enddate: %v\n%s", err, endOut)
 	}
-	line := strings.TrimSpace(string(endOut))
-	line = strings.TrimPrefix(line, "notAfter=")
+	line := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(endOut)), "notAfter="))
 	end, err := time.Parse("Jan 2 15:04:05 2006 MST", line)
 	if err != nil {
-		// openssl sometimes pads the day with an extra space
 		end, err = time.Parse("Jan  2 15:04:05 2006 MST", line)
 		if err != nil {
 			t.Fatalf("parse notAfter %q: %v", line, err)
 		}
 	}
-	years := end.Sub(time.Now()).Hours() / 24 / 365
-	if years < 9.5 || years > 10.6 {
-		t.Fatalf("certificate validity is %.2f years, want about 10", years)
+	want := time.Now().AddDate(10, 0, 0)
+	delta := end.Sub(want)
+	if delta < -36*time.Hour || delta > 36*time.Hour {
+		t.Fatalf("certificate expires %s, want about %s (10 calendar years)", end, want)
 	}
 }

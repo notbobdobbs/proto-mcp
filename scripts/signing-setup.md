@@ -63,7 +63,7 @@ Build → sign → verify → notarize → confirm:
 
 ```sh
 export DEVELOPER_ID='Developer ID Application: <NAME> (<TEAMID>)'
-make all                 # build all 4 binaries unsigned
+make all                 # build; locally signed when "proto-mcp local signing" exists
 make sign                # codesign each with hardened runtime + entitlements
 make verify-sign         # codesign --verify (signature validity)
 make notarize            # zip → notarytool submit --wait

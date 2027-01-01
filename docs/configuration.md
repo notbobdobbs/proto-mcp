@@ -18,11 +18,15 @@ protonmcp daemon install
 ```
 
 The certificate is named exactly `proto-mcp local signing`. It lives in
-your login Keychain, lasts 10 years, and is only for proto-mcp on this
-Mac. The private key is non-exportable, and only `/usr/bin/codesign`
-may use it without a prompt. The setup script may ask for your login
-password once. It does not take that password on the command line.
-Re-running the script leaves an existing certificate alone.
+your login Keychain, lasts 10 calendar years, and is only for proto-mcp
+on this Mac. The private key is non-exportable, and only
+`/usr/bin/codesign` may use it without a prompt. The setup script may
+ask for your login password once. It does not take that password on
+the command line. Re-running the script prints the existing identity
+SHA-1 and leaves it alone. If a certificate with that name exists
+without its private key, the script stops and prints a
+`security delete-certificate -Z <SHA-1>` command; it does not delete
+anything itself.
 
 If the identity is missing, `make all` still succeeds and prints one
 warning that points at the script.
@@ -41,10 +45,13 @@ check itself is unchanged.
 Verification: two consecutive cycles of rebuild, `protonmcp daemon
 install`, and daemon restart should show only the Touch ID prompt.
 
-To remove the certificate later:
+To remove the certificate later, use the SHA-1 printed by the setup
+script:
 
 ```sh
-security delete-identity -c "proto-mcp local signing" \
+security find-identity -v -p codesigning \
+  ~/Library/Keychains/login.keychain-db
+security delete-identity -Z <SHA-1> \
   ~/Library/Keychains/login.keychain-db
 ```
 
