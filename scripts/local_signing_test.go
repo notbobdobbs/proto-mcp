@@ -172,58 +172,16 @@ case "$cmd" in
       cp "$dir/cert.pem" "$capture/cert.pem"
       openssl x509 -in "$dir/cert.pem" -noout -fingerprint -sha1 \
         | sed 's/^.*=//;s/://g' > "${state_file}.sha1"
-      pubhash=$(openssl x509 -in "$dir/cert.pem" -noout -pubkey \
-        | openssl pkey -pubin -outform DER 2>/dev/null \
-        | openssl dgst -sha1 | awk '{print toupper($NF)}')
-      printf '%s\n' "$pubhash" > "${state_file}.pubhash"
     fi
     printf '%s\n' imported > "$state_file"
     exit 0
     ;;
-  find-key)
-    if ! need_login_keychain "$cmd $*"; then
-      echo "find-key was not limited to the login keychain: $*" >&2
-      exit 1
-    fi
-    echo "$*" | grep -q -- '-t private' || {
-      echo "find-key must request private keys: $*" >&2
-      exit 1
-    }
-    want_hash=""
-    want_label=""
-    prev=""
-    for arg in "$@"; do
-      if [ "$prev" = "-a" ]; then want_hash="$arg"; fi
-      if [ "$prev" = "-l" ]; then want_label="$arg"; fi
-      prev="$arg"
-    done
-    stored=""
-    if [ -f "${state_file}.pubhash" ]; then
-      stored=$(cat "${state_file}.pubhash")
-    fi
-    if [ -n "$want_hash" ]; then
-      if [ "${FAKE_FIND_KEY_A_MISS:-}" = "1" ]; then
-        exit 1
-      fi
-      if [ -n "$stored" ] && [ "$(echo "$want_hash" | tr '[:lower:]' '[:upper:]')" != "$stored" ]; then
-        echo "find-key -a got $want_hash, want $stored" >&2
-        exit 1
-      fi
-    fi
-    if [ -n "$want_label" ] && [ "$want_label" != "proto-mcp local signing" ]; then
-      exit 1
-    fi
-    echo 'keychain: "login.keychain-db"'
-    echo 'class: "keys"'
-    echo 'attributes:'
-    echo '    "labl"<blob>="proto-mcp local signing"'
-    if [ -n "$stored" ]; then
-      echo "    \"klbl\"<blob>=0x${stored}"
-    fi
+  add-trusted-cert)
     exit 0
     ;;
-  set-key-partition-list|add-trusted-cert)
-    exit 0
+  find-key|set-key-partition-list)
+    echo "script must not call $cmd: $*" >&2
+    exit 1
     ;;
   delete-certificate|delete-identity|delete-key)
     echo "script must not delete keychain items: $cmd $*" >&2
@@ -312,35 +270,17 @@ func TestCertScriptCreatesPairedIdentity(t *testing.T) {
 	if !strings.Contains(log, "login.keychain-db") {
 		t.Fatalf("operations were not scoped to the login keychain, log:\n%s", log)
 	}
-	if !strings.Contains(log, "set-key-partition-list") {
-		t.Fatalf("expected set-key-partition-list, log:\n%s", log)
+	if strings.Contains(log, "find-key") {
+		t.Fatalf("script must not look up the private key with find-key, log:\n%s", log)
 	}
-	part := partitionLines(log)
-	if !strings.Contains(part, "apple:") || !strings.Contains(part, "codesign:") {
-		t.Fatalf("partition list should include apple: and codesign:, got:\n%s", part)
-	}
-	if strings.Contains(part, "apple-tool:") {
-		t.Fatalf("partition list should drop apple-tool: unless required, got:\n%s", part)
-	}
-	if containsFlag(part, "-k") {
-		t.Fatalf("partition list must not take the login password with -k, log:\n%s", part)
-	}
-	if strings.Contains(part, `-l proto-mcp local signing`) || strings.Contains(part, `-l "proto-mcp local signing"`) {
-		// Matching the CN by guess is what the review rejected; the
-		// label must be the one macOS actually stored on the key.
-		if !strings.Contains(log, "find-key") {
-			t.Fatalf("partition list used the CN without first resolving the imported key, log:\n%s", log)
-		}
+	if strings.Contains(log, "set-key-partition-list") {
+		t.Fatalf("script must not set a key partition list, log:\n%s", log)
 	}
 	if !strings.Contains(log, "find-identity") || !strings.Contains(log, "-v") {
 		t.Fatalf("script must verify with find-identity -v, log:\n%s", log)
 	}
-	if !strings.Contains(log, "find-key") {
-		t.Fatalf("script must look up the imported private key, log:\n%s", log)
-	}
-	pub := pubkeyHash(t, filepath.Join(capture, "cert.pem"))
-	if !strings.Contains(strings.ToUpper(log), "-A "+pub) && !findKeyPassedHash(log, pub) {
-		t.Fatalf("find-key must receive the computed public-key hash %s, log:\n%s", pub, log)
+	if !strings.Contains(out, "macOS may ask once whether codesign can use the proto-mcp key: click Always Allow") {
+		t.Fatalf("script must warn before the interactive codesign probe, got:\n%s", out)
 	}
 	passBytes, err := os.ReadFile(filepath.Join(capture, "p12.pass"))
 	if err != nil {
@@ -408,6 +348,7 @@ func TestCertScriptExistingIdentityFailedVerifyExitsNonZero(t *testing.T) {
 	if !strings.Contains(out, "delete-identity -Z ") {
 		t.Fatalf("recovery must include delete-by-SHA-1:\n%s", out)
 	}
+	assertRecoveryOrder(t, out)
 }
 
 func TestCertScriptRerunAfterFailedVerifyExitsNonZero(t *testing.T) {
@@ -421,6 +362,7 @@ func TestCertScriptRerunAfterFailedVerifyExitsNonZero(t *testing.T) {
 	if err == nil {
 		t.Fatalf("re-run after failed verification must exit non-zero:\n%s", out)
 	}
+	assertRecoveryOrder(t, out)
 }
 
 func TestCertScriptVerifyFlag(t *testing.T) {
@@ -457,25 +399,6 @@ func TestCertScriptExistingIdentityCodesignProbeFailureExitsNonZero(t *testing.T
 	}
 	if !strings.Contains(out, "delete-identity -Z ") {
 		t.Fatalf("recovery must include delete-by-SHA-1:\n%s", out)
-	}
-}
-
-func TestCertScriptFindKeyFallback(t *testing.T) {
-	env, logFile := certEnv(t, "empty")
-	env = append(env, "FAKE_FIND_KEY_A_MISS=1")
-	out, err := runCertScript(t, env)
-	if err != nil {
-		t.Fatalf("fallback key lookup should succeed: %v\n%s", err, out)
-	}
-	if !strings.Contains(strings.ToLower(out), "fallback") && !strings.Contains(out, "enumerate") && !strings.Contains(out, "friendly") {
-		t.Fatalf("script must print which key lookup succeeded:\n%s", out)
-	}
-	log := readLog(t, logFile)
-	if !strings.Contains(log, "find-key") {
-		t.Fatalf("expected find-key calls:\n%s", log)
-	}
-	if !findKeyEnumeratedPrivate(log) {
-		t.Fatalf("fallback must enumerate private keys when -a misses, log:\n%s", log)
 	}
 }
 
@@ -534,6 +457,7 @@ func TestCertScriptVerificationFailureExitsNonZero(t *testing.T) {
 	if !strings.Contains(strings.ToLower(out), "verif") && !strings.Contains(out, "codesign") {
 		t.Fatalf("verification failure must explain recovery:\n%s", out)
 	}
+	assertRecoveryOrder(t, out)
 	_ = logFile
 }
 
@@ -577,13 +501,14 @@ func TestCertScriptSourceHygiene(t *testing.T) {
 	if strings.Contains(s, "set-generic-password-partition-list") {
 		t.Error("cert script must not use set-generic-password-partition-list")
 	}
+	if strings.Contains(s, "find-key") {
+		t.Error("cert script must not look up the private key with find-key")
+	}
+	if strings.Contains(s, "set-key-partition-list") {
+		t.Error("cert script must not set a key partition list")
+	}
 	if strings.Contains(s, "pass:") {
 		t.Error("cert script must not put the p12 password on the openssl command line")
-	}
-	for _, line := range strings.Split(s, "\n") {
-		if strings.Contains(line, "set-key-partition-list") && strings.Contains(line, " -k") {
-			t.Error("partition list must not pass the login password with -k")
-		}
 	}
 }
 
@@ -792,8 +717,14 @@ func TestDocsCoverLocalSigning(t *testing.T) {
 	if !strings.Contains(strings.ToLower(s), "impersonat") {
 		t.Error("security.md must note impersonation risk")
 	}
-	if !strings.Contains(s, "apple:") {
-		t.Error("security.md must explain the apple: partition residual")
+	if strings.Contains(strings.ToLower(s), "partition list") || strings.Contains(s, "apple:") {
+		t.Error("security.md must not describe a signing-key partition list")
+	}
+	if !strings.Contains(s, "Always Allow") {
+		t.Error("security.md must describe the one-time codesign Always Allow")
+	}
+	if !strings.Contains(string(setup), "Always Allow") {
+		t.Error("signing-setup.md must describe the one-time codesign Always Allow")
 	}
 	if !strings.Contains(strings.ToLower(s), "throwaway") && !strings.Contains(s, "PKCS#12") && !strings.Contains(s, "p12") {
 		t.Error("security.md must document the ephemeral p12 passphrase visibility")
@@ -863,50 +794,20 @@ func loginPasswordFlag(log string) bool {
 	return false
 }
 
-func partitionLines(log string) string {
-	var b strings.Builder
-	for _, line := range strings.Split(log, "\n") {
-		if strings.Contains(line, "set-key-partition-list") {
-			b.WriteString(line)
-			b.WriteByte('\n')
-		}
-	}
-	return b.String()
-}
-
-func pubkeyHash(t *testing.T, certPath string) string {
+func assertRecoveryOrder(t *testing.T, out string) {
 	t.Helper()
-	cmd := exec.Command("bash", "-c", `openssl x509 -in "$1" -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha1 | awk '{print toupper($NF)}'`, "hash", certPath)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("pubkey hash: %v\n%s", err, out)
+	reason := strings.Index(strings.ToLower(out), "did not")
+	if reason < 0 {
+		reason = strings.Index(strings.ToLower(out), "verif")
 	}
-	return strings.TrimSpace(string(out))
-}
-
-func findKeyEnumeratedPrivate(log string) bool {
-	for _, line := range strings.Split(log, "\n") {
-		if !strings.Contains(line, "find-key") {
-			continue
-		}
-		if strings.Contains(line, "-t private") && !strings.Contains(line, " -a ") {
-			return true
-		}
+	del := strings.Index(out, "delete-identity -Z ")
+	rerun := strings.LastIndex(out, "make-local-signing-cert.sh")
+	if reason < 0 || del < 0 || rerun < 0 {
+		t.Fatalf("recovery must explain the failure, print delete-by-SHA-1, then say to re-run:\n%s", out)
 	}
-	return false
-}
-
-func findKeyPassedHash(log, hash string) bool {
-	hash = strings.ToUpper(hash)
-	for _, line := range strings.Split(log, "\n") {
-		if !strings.Contains(line, "find-key") {
-			continue
-		}
-		if strings.Contains(strings.ToUpper(line), hash) {
-			return true
-		}
+	if !(reason < del && del < rerun) {
+		t.Fatalf("recovery text order must be failure, delete-by-SHA-1, then re-run:\n%s", out)
 	}
-	return false
 }
 
 func assertLocalCert(t *testing.T, certPath string) {

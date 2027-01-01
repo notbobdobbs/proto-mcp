@@ -24,8 +24,10 @@
 # the login password. Same-user processes can see it briefly in argv;
 # the p12 and the password file are deleted when this script exits.
 #
-# macOS may ask for your login password once (partition list and
-# trust). That password is not taken on the command line.
+# The PKCS#12 import uses -x and -T /usr/bin/codesign, without -A.
+# On first use, macOS may ask once whether codesign can use the key:
+# click Always Allow. That prompt may also ask for the login password.
+# The password is not taken on the command line.
 #
 # Remove a leftover certificate by SHA-1:
 #   security delete-certificate -Z <SHA-1> \
@@ -187,80 +189,6 @@ days_until_plus_10_years() {
 	echo $(( (end - now + 86399) / 86400 ))
 }
 
-pubkey_hash() {
-	local cert="$1"
-	local pub="${workdir}/pub.pem"
-	local der="${workdir}/pub.der"
-	openssl x509 -in "${cert}" -noout -pubkey >"${pub}" 2>/dev/null
-	if ! openssl pkey -pubin -in "${pub}" -outform DER -out "${der}" >/dev/null 2>&1; then
-		openssl rsa -pubin -in "${pub}" -outform DER -out "${der}" >/dev/null 2>&1
-	fi
-	openssl dgst -sha1 "${der}" 2>/dev/null | awk '{ print toupper($NF) }'
-}
-
-labels_in_find_key() {
-	sed -n 's/.*"labl"<blob>="\([^"]*\)".*/\1/p' "$1"
-}
-
-# Resolve the imported private key. Prefer the application-label hash.
-# If that lookup is empty, enumerate private keys and match the
-# public-key hash attribute, then the PKCS#12 friendly name.
-# Sets KEY_LABEL and KEY_LOOKUP. Returns 1 if none, 2 if ambiguous.
-resolve_imported_key() {
-	local want="$1"
-	local raw="${workdir}/find-key.txt"
-	local labels count
-	KEY_LABEL=""
-	KEY_LOOKUP=""
-
-	security find-key -a "${want}" -t private "${KEYCHAIN}" >"${raw}" 2>/dev/null || true
-	labels="$(labels_in_find_key "${raw}")"
-	count="$(count_lines "${labels}")"
-	if [ "${count}" -eq 1 ]; then
-		KEY_LABEL="$(printf '%s\n' "${labels}" | awk 'NF { print; exit }')"
-		KEY_LOOKUP="application-label hash"
-		return 0
-	fi
-	if [ "${count}" -gt 1 ]; then
-		return 2
-	fi
-
-	security find-key -t private "${KEYCHAIN}" >"${raw}" 2>/dev/null || true
-	labels="$(awk -v want="$(printf '%s' "${want}" | tr '[:lower:]' '[:upper:]')" '
-		BEGIN { RS=""; IGNORECASE=1 }
-		index(toupper($0), want) {
-			if (match($0, /"labl"<blob>="[^"]+"/)) {
-				lab=substr($0, RSTART, RLENGTH)
-				sub(/^"labl"<blob>="/, "", lab)
-				sub(/"$/, "", lab)
-				print lab
-			}
-		}
-	' "${raw}")"
-	count="$(count_lines "${labels}")"
-	if [ "${count}" -eq 1 ]; then
-		KEY_LABEL="$(printf '%s\n' "${labels}" | awk 'NF { print; exit }')"
-		KEY_LOOKUP="fallback enumeration"
-		return 0
-	fi
-	if [ "${count}" -gt 1 ]; then
-		return 2
-	fi
-
-	security find-key -l "${IDENTITY}" -t private "${KEYCHAIN}" >"${raw}" 2>/dev/null || true
-	labels="$(labels_in_find_key "${raw}")"
-	count="$(count_lines "${labels}")"
-	if [ "${count}" -eq 1 ]; then
-		KEY_LABEL="$(printf '%s\n' "${labels}" | awk 'NF { print; exit }')"
-		KEY_LOOKUP="fallback friendly name"
-		return 0
-	fi
-	if [ "${count}" -gt 1 ]; then
-		return 2
-	fi
-	return 1
-}
-
 # Same check for create, re-run, and --verify: exactly this SHA-1 is a
 # valid codesigning identity in the login keychain, and codesign can
 # sign a throwaway file with it.
@@ -270,7 +198,7 @@ verify_identity() {
 	valid_hashes="$(list_exact_identity_hashes -v)"
 	valid_count="$(count_lines "${valid_hashes}")"
 	if [ "${valid_count}" -ne 1 ] || ! printf '%s\n' "${valid_hashes}" | grep -Fx "${sha}" >/dev/null; then
-		echo "  find-identity -v -p codesigning did not list exactly one identity with SHA-1 ${sha}." >&2
+		echo "error: find-identity -v -p codesigning did not list exactly one identity with SHA-1 ${sha}." >&2
 		return 1
 	fi
 	probe="${workdir}/codesign-probe"
@@ -282,8 +210,9 @@ verify_identity() {
 		printf 'probe\n' >"${probe}"
 	fi
 	chmod 700 "${probe}"
+	echo "macOS may ask once whether codesign can use the proto-mcp key: click Always Allow"
 	if ! codesign --force --sign "${sha}" "${probe}" >/dev/null 2>"${workdir}/codesign.err"; then
-		echo "  Test codesign --sign ${sha} failed." >&2
+		echo "error: test codesign --sign ${sha} failed." >&2
 		return 1
 	fi
 	return 0
@@ -294,11 +223,11 @@ recovery_after_import() {
 	echo "error: the identity did not verify." >&2
 	echo "  This script will not delete anything automatically." >&2
 	if [ -n "${sha}" ]; then
-		echo "  Remove it by SHA-1, then re-run this script:" >&2
-		echo "    security delete-certificate -Z ${sha} ${KEYCHAIN}" >&2
+		echo "  Remove the leftover by SHA-1:" >&2
 		echo "    security delete-identity -Z ${sha} ${KEYCHAIN}" >&2
+		echo "    security delete-certificate -Z ${sha} ${KEYCHAIN}" >&2
+		echo "  Then re-run: scripts/make-local-signing-cert.sh" >&2
 	fi
-	echo "  Then re-run: scripts/make-local-signing-cert.sh" >&2
 }
 
 # ----- existing state -------------------------------------------------------
@@ -402,34 +331,6 @@ security import "${p12}" \
 p12pass=""
 
 created_sha="$(cert_sha1 "${cert_pem}")"
-app_label="$(pubkey_hash "${cert_pem}")"
-key_status=0
-resolve_imported_key "${app_label}" || key_status=$?
-if [ "${key_status}" -ne 0 ] || [ -z "${KEY_LABEL}" ]; then
-	recovery_after_import "${created_sha}"
-	if [ "${key_status}" -eq 2 ]; then
-		echo "  More than one private key matched the imported identity." >&2
-	else
-		echo "  Could not find the imported private key." >&2
-	fi
-	exit 1
-fi
-echo "Key lookup succeeded via ${KEY_LOOKUP}."
-
-# Partition list on that exact key. apple: is required for Apple-signed
-# /usr/bin/codesign. No -k: security prompts for the keychain password.
-if ! security set-key-partition-list \
-	-S apple:,codesign: \
-	-s \
-	-t private \
-	-l "${KEY_LABEL}" \
-	-a "${app_label}" \
-	"${KEYCHAIN}" \
-	>/dev/null; then
-	recovery_after_import "${created_sha}"
-	echo "  Could not set the partition list on the imported key." >&2
-	exit 1
-fi
 
 if ! security add-trusted-cert -p codeSign -k "${KEYCHAIN}" "${cert_pem}"; then
 	echo "warning: could not set user-domain trust for code signing." >&2
