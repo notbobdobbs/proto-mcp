@@ -213,6 +213,9 @@ verify_identity() {
 	echo "macOS may ask once whether codesign can use the proto-mcp key: click Always Allow"
 	if ! codesign --force --sign "${sha}" "${probe}" >/dev/null 2>"${workdir}/codesign.err"; then
 		echo "error: test codesign --sign ${sha} failed." >&2
+		if [ -s "${workdir}/codesign.err" ]; then
+			cat "${workdir}/codesign.err" >&2
+		fi
 		return 1
 	fi
 	return 0
@@ -252,14 +255,14 @@ if [ "${identity_count}" -eq 1 ]; then
 	exit 0
 fi
 
+if [ "${cert_count}" -ge 1 ]; then
+	half_created "${cert_hashes}"
+fi
+
 if [ "${VERIFY_ONLY}" -eq 1 ]; then
 	echo "error: no identity named \"${IDENTITY}\" is in the login Keychain." >&2
 	echo "  Create it with: scripts/make-local-signing-cert.sh" >&2
 	exit 1
-fi
-
-if [ "${cert_count}" -ge 1 ]; then
-	half_created "${cert_hashes}"
 fi
 
 # ----- create ---------------------------------------------------------------
@@ -314,7 +317,8 @@ openssl_quiet pkcs12 -export ${legacy_args} \
 chmod 600 "${p12}"
 
 echo "Importing \"${IDENTITY}\" into the login Keychain."
-echo "The private key is non-exportable. Only /usr/bin/codesign is trusted to use it without a prompt."
+echo "The private key is non-exportable. Only /usr/bin/codesign is on its trusted-app list."
+echo "On first use, macOS may ask once whether codesign can use the proto-mcp key: click Always Allow."
 echo "macOS may ask for your login password once."
 echo "The PKCS#12 wrapping passphrase is a random throwaway passed to security import with -P;"
 echo "it is not the login password, and the p12 is deleted when this script exits."

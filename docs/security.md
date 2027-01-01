@@ -146,13 +146,12 @@ it.
   self-signed identity `proto-mcp local signing` so Keychain "Always
   Allow" survives a rebuild. Anything that can use that signing key
   could impersonate proto-mcp to the Keychain. The key is therefore
-  non-exportable, and only `/usr/bin/codesign` is trusted to use it
-  without a prompt. Anyone who can run `codesign` as you, or who can
-  approve a Keychain prompt for another tool, is inside that boundary.
-  Only `/usr/bin/codesign` is on the key's trusted-app list. Other
-  apps prompt. On first use, macOS may ask once whether codesign can
-  use the proto-mcp key; click Always Allow. That prompt may also
-  ask for the login password. During setup, the PKCS#12
+  non-exportable, and only `/usr/bin/codesign` is on the key's
+  trusted-app list. Other apps prompt. On first use, macOS may ask
+  once whether codesign can use the proto-mcp key; click Always Allow.
+  That prompt may also ask for the login password. Anyone who can
+  run `codesign` as you, or who can approve a Keychain prompt for
+  another tool, is inside that boundary. During setup, the PKCS#12
   wrapping passphrase is a random throwaway. `security import` takes
   it with `-P`, so same-user processes can see that throwaway value
   briefly. The mode-600 passphrase file is also readable by same-user

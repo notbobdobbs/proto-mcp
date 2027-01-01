@@ -282,6 +282,9 @@ func TestCertScriptCreatesPairedIdentity(t *testing.T) {
 	if !strings.Contains(out, "macOS may ask once whether codesign can use the proto-mcp key: click Always Allow") {
 		t.Fatalf("script must warn before the interactive codesign probe, got:\n%s", out)
 	}
+	if strings.Contains(out, "without a prompt") {
+		t.Fatalf("import banner must not claim codesign can use the key without a prompt:\n%s", out)
+	}
 	passBytes, err := os.ReadFile(filepath.Join(capture, "p12.pass"))
 	if err != nil {
 		t.Fatal("import did not capture the throwaway passphrase")
@@ -432,6 +435,32 @@ func TestCertScriptHalfCreatedExitsNonZero(t *testing.T) {
 	}
 }
 
+func TestCertScriptVerifyFlagHalfCreatedExitsNonZero(t *testing.T) {
+	env, logFile := certEnv(t, "half")
+	root := repoRoot(t)
+	cmd := exec.Command("bash", filepath.Join(root, "scripts", "make-local-signing-cert.sh"), "--verify")
+	cmd.Dir = root
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("--verify with an orphan certificate must not exit 0:\n%s", out)
+	}
+	text := string(out)
+	if !strings.Contains(text, "delete-certificate -Z ") {
+		t.Fatalf("--verify half-created recovery must include delete-by-SHA-1:\n%s", text)
+	}
+	if !strings.Contains(text, "no paired private key") && !strings.Contains(text, "without") {
+		t.Fatalf("--verify must report the half-created state:\n%s", text)
+	}
+	if strings.Contains(text, "no identity named") {
+		t.Fatalf("--verify must not treat an orphan certificate as a missing identity:\n%s", text)
+	}
+	log := readLog(t, logFile)
+	if strings.Contains(log, "import ") || strings.Contains(log, "delete-") {
+		t.Fatalf("--verify half-created state must not import or delete:\n%s", log)
+	}
+}
+
 func TestCertScriptMultipleIdentitiesRefused(t *testing.T) {
 	env, logFile := certEnv(t, "multi")
 	out, err := runCertScript(t, env)
@@ -468,6 +497,13 @@ func TestCertScriptCodesignProbeFailureExitsNonZero(t *testing.T) {
 	if err == nil {
 		t.Fatalf("codesign probe failure must exit non-zero:\n%s", out)
 	}
+	if !strings.Contains(out, "codesign failed") {
+		t.Fatalf("failed probe must print codesign stderr:\n%s", out)
+	}
+	if !strings.Contains(out, "delete-identity -Z ") && !strings.Contains(out, "delete-certificate -Z ") {
+		t.Fatalf("create-path probe failure must include delete-by-SHA-1 recovery:\n%s", out)
+	}
+	assertRecoveryOrder(t, out)
 }
 
 func TestCertScriptSourceHygiene(t *testing.T) {
@@ -722,6 +758,9 @@ func TestDocsCoverLocalSigning(t *testing.T) {
 	}
 	if !strings.Contains(s, "Always Allow") {
 		t.Error("security.md must describe the one-time codesign Always Allow")
+	}
+	if strings.Contains(s, "without a prompt") {
+		t.Error("security.md must not claim codesign can use the key without a prompt")
 	}
 	if !strings.Contains(string(setup), "Always Allow") {
 		t.Error("signing-setup.md must describe the one-time codesign Always Allow")
