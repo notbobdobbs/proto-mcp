@@ -1,5 +1,67 @@
 # Configuration, locking & observability
 
+## Local source builds and Keychain prompts
+
+A Homebrew install uses Developer ID signatures, so Keychain already
+sees a stable program. A source build is different: each `make all`
+gets a fresh ad-hoc signature, and macOS treats every rebuild as a new
+program. The login Keychain then asks for your password once per
+binary and once per item (`zone.dort.protonmcp`: `store-key`,
+`session`, `http-bearer`).
+
+To keep one identity across rebuilds, create a local certificate once:
+
+```sh
+./scripts/make-local-signing-cert.sh
+./scripts/make-local-signing-cert.sh --verify
+make all
+protonmcp daemon install
+```
+
+The certificate is named exactly `proto-mcp local signing`. It lives in
+your login Keychain, lasts 10 calendar years, and is only for proto-mcp
+on this Mac. The private key is non-exportable, and only
+`/usr/bin/codesign` is on the key's trusted-app list. The import uses
+`-x` and `-T /usr/bin/codesign`, without `-A`. On the first real use,
+including the setup script's `codesign` check, macOS may ask once
+whether codesign can use the proto-mcp key. Click **Always Allow**.
+That prompt may also ask for your login password. The script does
+not take that password on the command line. Re-running the script,
+or passing `--verify`, checks that the login Keychain lists that
+SHA-1 as a valid codesigning identity and that `codesign` can sign
+with it. Success prints the SHA-1 and leaves the identity alone. A
+failed check exits non-zero and prints delete-by-SHA-1 recovery;
+the script does not delete anything itself. If a certificate with
+that name exists without its private key, the script stops and
+prints a `security delete-certificate -Z <SHA-1>` command.
+
+If the identity is missing, `make all` still succeeds and prints one
+warning that points at the script.
+
+After you switch to this identity, the first daemon start (and the
+first CLI Keychain access) can still show a Keychain dialog for each
+item. Click **Always Allow**. Do not use
+`security set-generic-password-partition-list` or any other shortcut
+that puts the login password on a command line.
+
+Signing changes the daemon binary, so the recorded SHA-256 from
+install no longer matches. After every rebuild, rerun
+`protonmcp daemon install` before you start the daemon. The integrity
+check itself is unchanged.
+
+Verification: two consecutive cycles of rebuild, `protonmcp daemon
+install`, and daemon restart should show only the Touch ID prompt.
+
+To remove the certificate later, use the SHA-1 printed by the setup
+script:
+
+```sh
+security find-identity -v -p codesigning \
+  ~/Library/Keychains/login.keychain-db
+security delete-identity -Z <SHA-1> \
+  ~/Library/Keychains/login.keychain-db
+```
+
 ## Policy
 
 Every tool's behavior is governed by a YAML policy. Defaults live in

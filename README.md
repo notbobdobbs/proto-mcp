@@ -212,9 +212,13 @@ make all                          # builds bin/* + the Swift helpers
 arm64 + x86_64 and `lipo`s them into `bin/universal/` — that's what a
 release ships, so the cask works on both Apple silicon and Intel.
 
-Source builds are ad-hoc signed by default and work fully (the Touch ID
-gate, policy, audit, and lock/unlock all run the same). For a
-locally-signed build, see
+Source builds work fully (the Touch ID gate, policy, audit, and
+lock/unlock all run the same). Without a stable local signature, each
+rebuild looks like a new program to Keychain. Create the identity once
+with `./scripts/make-local-signing-cert.sh`, then `make all` signs with
+it. After every rebuild, rerun `protonmcp daemon install`. Details:
+[configuration.md](./docs/configuration.md#local-source-builds-and-keychain-prompts).
+Developer ID signing for a release is in
 [`scripts/signing-setup.md`](./scripts/signing-setup.md).
 
 ## Good to know

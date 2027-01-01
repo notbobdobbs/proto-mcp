@@ -142,6 +142,25 @@ it.
   ships. A signed binary carrying that entitlement is killed by the
   kernel at launch. The application-layer Touch ID gate is the practical
   security boundary, by design.
+- **Local signing key.** Source builds can be signed with the
+  self-signed identity `proto-mcp local signing` so Keychain "Always
+  Allow" survives a rebuild. Anything that can use that signing key
+  could impersonate proto-mcp to the Keychain. The key is therefore
+  non-exportable, and only `/usr/bin/codesign` is on the key's
+  trusted-app list. Other apps prompt. On first use, macOS may ask
+  once whether codesign can use the proto-mcp key; click Always Allow.
+  That prompt may also ask for the login password. Anyone who can
+  run `codesign` as you, or who can approve a Keychain prompt for
+  another tool, is inside that boundary. During setup, the PKCS#12
+  wrapping passphrase is a random throwaway. `security import` takes
+  it with `-P`, so same-user processes can see that throwaway value
+  briefly. The mode-600 passphrase file is also readable by same-user
+  processes until the script exits; it is removed on every exit path.
+  Before removal, the script overwrites the plaintext key PEM, the
+  p12, and the passphrase file. Overwriting is best-effort on APFS/SSD
+  copy-on-write. It is not the login password, and the p12 is deleted
+  when the setup script exits. Release binaries still use Developer ID;
+  this identity is local only.
 - **A local account already compromised.** Everything runs as your user.
   Malware already executing as you can read the Keychain (the login
   keychain is not sealed to this binary; see the item above), the

@@ -64,4 +64,4 @@ For distribution (binaries that leave the dev machine):
 - Bundle into `protonmcp.app/Contents/MacOS/protonmcp-touchid` with an `Info.plist` containing `NSFaceIDUsageDescription`.
 - `xcrun notarytool submit` + staple the ticket.
 
-Local development uses ad-hoc signing only; Gatekeeper allows binaries built locally without complaint.
+Local development uses an ad-hoc signature unless `proto-mcp local signing` exists; `make touchid` then signs with that identity's SHA-1. Gatekeeper allows binaries built locally without complaint.

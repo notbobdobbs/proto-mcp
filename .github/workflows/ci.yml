@@ -41,6 +41,13 @@ jobs:
         # biometric hardware.
         run: make touchid
 
+      - name: local build without signing identity
+        # Hosted runners do not have "proto-mcp local signing".
+        # make all must still succeed and print the setup warning.
+        run: |
+          make all > /tmp/make-all-local-sign.txt 2>&1
+          grep -F 'scripts/make-local-signing-cert.sh' /tmp/make-all-local-sign.txt
+
       - name: go test -race
         # macos-latest blocks in SecItemAdd waiting for a keychain
         # dialog. Test binaries honor this fixed key; production

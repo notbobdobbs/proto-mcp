@@ -4,6 +4,14 @@ Operator-side notes for setting up Developer ID signing + notarization
 on a dev machine. Read once, then use the `make sign` / `make
 notarize` targets from then on.
 
+Local source builds are a separate path: `scripts/make-local-signing-cert.sh`
+creates the identity `proto-mcp local signing`, and `make all` uses it
+when it exists. That identity is not a Developer ID and is not used by
+`make sign`. The import trusts only `/usr/bin/codesign`. On first use,
+macOS may ask once whether codesign can use the proto-mcp key: click
+Always Allow. That prompt may also ask for the login password. See
+[configuration.md](../docs/configuration.md#local-source-builds-and-keychain-prompts).
+
 ## Prerequisites
 
 1. **Apple Developer Program enrollment** ($99/year). The team has
@@ -57,7 +65,7 @@ Build → sign → verify → notarize → confirm:
 
 ```sh
 export DEVELOPER_ID='Developer ID Application: <NAME> (<TEAMID>)'
-make all                 # build all 4 binaries unsigned
+make all                 # build; locally signed when "proto-mcp local signing" exists
 make sign                # codesign each with hardened runtime + entitlements
 make verify-sign         # codesign --verify (signature validity)
 make notarize            # zip → notarytool submit --wait
