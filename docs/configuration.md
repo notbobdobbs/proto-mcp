@@ -267,8 +267,10 @@ on this Mac. Deleting only a marker file does not lift a pause, because
 the counter file can still say paused or broken. The reset takes effect
 after a daemon restart. There is no remote tool for that reset. Before
 every remote move or label, and at daemon start, the daemon checks that
-the filing state directory and `http-filing.json` are writable. If they
-are not, remote move and label are refused.
+it can still persist the filing state: either by writing in the filing
+state directory, or by updating an existing `http-filing.json` in place
+when that file is writable. If neither is possible, remote move and
+label are refused.
 
 If you add `labels_create`, `labels_update`, `folders_create`, or
 `folders_update`, each still requires Touch ID, but one approval opens
