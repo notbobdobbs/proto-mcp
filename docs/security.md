@@ -90,6 +90,9 @@ it.
 - **Write authorization.** Every state-changing tool is deny-by-default
   in policy and fires a per-call Touch ID prompt showing the literal
   recipients and subject. `mail_send` has TTL 0 — every send re-prompts.
+  The HTTP door's filing tools, when listed, follow the remote filing
+  rules in [The remote door](#the-remote-door) instead of a prompt on
+  every `mail_move` or `mail_label`.
 - **Binary tampering.** Hardened-runtime, signed, notarized binaries
   plus a SHA-256 self-check that refuses to run a swapped binary.
 - **Log leakage.** Secrets are redacted; bodies are reduced to
@@ -265,6 +268,22 @@ The socket's peer checks stay; they simply do not apply to HTTP.
   `mail_draft_delete` are not on the list, and adding a name cannot
   beat a policy `deny`. Sends still require Touch ID showing the real
   recipients, `ttl` 0. Filing stays off the default list.
+- **Remote filing, when you add it, is narrower than local filing.**
+  HTTP `tools/list` shows only the effective `remote_tools` list.
+  `mail_move` may target Inbox, Archive, or a mirrored user folder.
+  System folders such as Trash, Spam, Sent, Drafts, and All Mail are
+  refused by name and by ID. `mail_label` may change mirrored user
+  labels or Starred. Messages in Spam or Trash, and message IDs that
+  are not in the mirror, are refused. After those checks, remote move
+  and label skip the per-call Touch ID prompt. A persistent daily
+  counter in `http-filing.json` (mode `0600`, local midnight reset)
+  asks Touch ID every 300 successful move-or-label calls, with a Mac
+  notification. Decline or timeout pauses those two tools until local
+  midnight. Label and folder create/update still require Touch ID;
+  one approval covers any of those four calls for 5 minutes, and
+  updates act only on mirrored user labels and folders. Each of those
+  remote writes appends tool, id, from, to, and timestamp to
+  `audit.log`, without bodies or addresses. Local stdio is unchanged.
 - **The off-site kill switch is the Tailscale admin console.** Disable
   Funnel, or disable this Mac's node. That cuts the network when you
   are not at the Mac. The daemon may still be listening on loopback.

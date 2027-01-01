@@ -245,6 +245,28 @@ func (s *Server) UseReadCap(fn func(string) error)    { s.ensureMiddleware().rea
 func (s *Server) UseTrashGuard(fn func(context.Context, json.RawMessage) error) {
 	s.ensureMiddleware().trashGuard = fn
 }
+func (s *Server) UseFilingGuard(fn func(context.Context, string, json.RawMessage) error) {
+	s.ensureMiddleware().filingGuard = fn
+}
+func (s *Server) UseFilingCanon(fn func(string, json.RawMessage) json.RawMessage) {
+	s.ensureMiddleware().filingCanon = fn
+}
+func (s *Server) UseFilingCap(before func(context.Context, string) error, after func(string)) {
+	m := s.ensureMiddleware()
+	m.filingBefore = before
+	m.filingAfter = after
+}
+func (s *Server) UseCRUDWindow(hit func() bool, grant func()) {
+	m := s.ensureMiddleware()
+	m.crudHit = hit
+	m.crudGrant = grant
+}
+func (s *Server) UseFilingAudit(fn func(tool string, args json.RawMessage, result *ToolResult)) {
+	s.ensureMiddleware().filingAudit = fn
+}
+func (s *Server) UseFilingFrom(fn func(tool string, args json.RawMessage) string) {
+	s.ensureMiddleware().filingFrom = fn
+}
 
 // Conn is one MCP connection's initialized flag. The HTTP door keeps
 // one per session. The stdio and socket paths keep theirs inside Serve.
@@ -418,7 +440,7 @@ func (s *Server) dispatch(ctx context.Context, state *connState, req *Request) *
 			resp.Error = NewError(CodeInvalidRequest, "server not initialized")
 			return resp
 		}
-		result, jrErr := s.handleToolsList(req.Params)
+		result, jrErr := s.handleToolsList(ctx, req.Params)
 		if jrErr != nil {
 			resp.Error = jrErr
 			return resp
@@ -469,11 +491,27 @@ func (s *Server) handleInitialize(raw json.RawMessage) (*InitializeResult, *Erro
 	}, nil
 }
 
-func (s *Server) handleToolsList(_ json.RawMessage) (*ListToolsResult, *Error) {
+func (s *Server) handleToolsList(ctx context.Context, _ json.RawMessage) (*ListToolsResult, *Error) {
 	// We ignore the cursor param for v1 — every registered tool fits
 	// in one response. If the registry ever gets huge (50+ tools)
 	// we'll add real pagination here.
-	return &ListToolsResult{Tools: s.Tools()}, nil
+	tools := s.Tools()
+	if c, ok := caller.FromContext(ctx); ok && c.Transport == caller.TransportHTTP {
+		// HTTP lists only the effective remote allowlist. A missing
+		// hook lists nothing: that is not every tool.
+		filtered := make([]Tool, 0, len(tools))
+		allow := func(string) bool { return false }
+		if s.middleware != nil && s.middleware.remoteAllow != nil {
+			allow = s.middleware.remoteAllow
+		}
+		for _, t := range tools {
+			if allow(t.Name) {
+				filtered = append(filtered, t)
+			}
+		}
+		tools = filtered
+	}
+	return &ListToolsResult{Tools: tools}, nil
 }
 
 func (s *Server) handleToolsCall(ctx context.Context, raw json.RawMessage) (*ToolResult, *Error) {
