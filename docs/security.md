@@ -155,9 +155,11 @@ it.
   prompt; they are not given silent access. During setup, the PKCS#12
   wrapping passphrase is a random throwaway. `security import` takes
   it with `-P`, so same-user processes can see that throwaway value
-  briefly. It is not the login password, and the p12 is deleted when
-  the setup script exits. Release binaries still use Developer ID;
-  this identity is local only.
+  briefly. The mode-600 passphrase file is also readable by same-user
+  processes until the script exits; it is removed on every exit path.
+  It is not the login password, and the p12 is deleted when the setup
+  script exits. Release binaries still use Developer ID; this identity
+  is local only.
 - **A local account already compromised.** Everything runs as your user.
   Malware already executing as you can read the Keychain (the login
   keychain is not sealed to this binary; see the item above), the

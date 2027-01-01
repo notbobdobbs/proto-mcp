@@ -51,19 +51,13 @@ resolve_identity() {
 	command -v security >/dev/null 2>&1 || return 1
 	local raw hashes count
 	raw="$(security find-identity -v -p codesigning "${KEYCHAIN}" 2>/dev/null || true)"
-	hashes="$(printf '%s\n' "${raw}" | awk -v want="${IDENTITY}" '
-		{
-			hash=""
-			name=""
-			if (match($0, /[0-9A-Fa-f]{40}/)) {
-				hash=toupper(substr($0, RSTART, RLENGTH))
-			}
-			if (match($0, /"[^"]*"/)) {
-				name=substr($0, RSTART+1, RLENGTH-2)
-			}
-			if (hash != "" && name == want) print hash
-		}
-	')"
+	hashes="$(printf '%s\n' "${raw}" | while IFS= read -r line; do
+		if [[ "${line}" =~ ^[[:space:]]*[0-9]+\)[[:space:]]([0-9A-Fa-f]{40})[[:space:]]\"([^\"]+)\" ]]; then
+			if [ "${BASH_REMATCH[2]}" = "${IDENTITY}" ]; then
+				printf '%s\n' "${BASH_REMATCH[1]}" | tr '[:lower:]' '[:upper:]'
+			fi
+		fi
+	done)"
 	count="$(printf '%s\n' "${hashes}" | awk 'NF { n++ } END { print n+0 }')"
 	if [ "${count}" -eq 0 ]; then
 		return 1

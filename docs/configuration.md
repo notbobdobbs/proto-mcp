@@ -13,6 +13,7 @@ To keep one identity across rebuilds, create a local certificate once:
 
 ```sh
 ./scripts/make-local-signing-cert.sh
+./scripts/make-local-signing-cert.sh --verify
 make all
 protonmcp daemon install
 ```
@@ -22,11 +23,14 @@ your login Keychain, lasts 10 calendar years, and is only for proto-mcp
 on this Mac. The private key is non-exportable, and only
 `/usr/bin/codesign` may use it without a prompt. The setup script may
 ask for your login password once. It does not take that password on
-the command line. Re-running the script prints the existing identity
-SHA-1 and leaves it alone. If a certificate with that name exists
-without its private key, the script stops and prints a
-`security delete-certificate -Z <SHA-1>` command; it does not delete
-anything itself.
+the command line. Re-running the script, or passing `--verify`, checks
+that the login Keychain lists that SHA-1 as a valid codesigning
+identity and that `codesign` can sign with it. Success prints the
+SHA-1 and leaves the identity alone. A failed check exits non-zero
+and prints delete-by-SHA-1 recovery; the script does not delete
+anything itself. If a certificate with that name exists without its
+private key, the script stops and prints a
+`security delete-certificate -Z <SHA-1>` command.
 
 If the identity is missing, `make all` still succeeds and prints one
 warning that points at the script.

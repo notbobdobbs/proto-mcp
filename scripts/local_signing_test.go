@@ -121,10 +121,16 @@ case "$cmd" in
     fi
     want_valid=0
     echo "$*" | grep -q -- '-v' && want_valid=1
+    # A hash that is not in the identity column must be ignored.
+    echo 'note: DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD "proto-mcp local signing"'
     case "$state" in
       present)
-        echo '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "proto-mcp local signing"'
-        echo '     1 identities found'
+        if [ "$want_valid" = "1" ] && [ "${FAKE_VERIFY_FAIL:-}" = "1" ]; then
+          echo '     0 valid identities found'
+        else
+          echo '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "proto-mcp local signing"'
+          echo '     1 identities found'
+        fi
         ;;
       multi)
         echo '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "proto-mcp local signing"'
@@ -155,20 +161,65 @@ case "$cmd" in
     base=$(basename "$src")
     cp "$src" "$capture/$base"
     dir=$(dirname "$src")
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "-P" ]; then
+        printf '%s\n' "$arg" > "$capture/p12.pass"
+      fi
+      prev="$arg"
+    done
     if [ -f "$dir/cert.pem" ]; then
       cp "$dir/cert.pem" "$capture/cert.pem"
       openssl x509 -in "$dir/cert.pem" -noout -fingerprint -sha1 \
         | sed 's/^.*=//;s/://g' > "${state_file}.sha1"
+      pubhash=$(openssl x509 -in "$dir/cert.pem" -noout -pubkey \
+        | openssl pkey -pubin -outform DER 2>/dev/null \
+        | openssl dgst -sha1 | awk '{print toupper($NF)}')
+      printf '%s\n' "$pubhash" > "${state_file}.pubhash"
     fi
     printf '%s\n' imported > "$state_file"
     exit 0
     ;;
   find-key)
+    if ! need_login_keychain "$cmd $*"; then
+      echo "find-key was not limited to the login keychain: $*" >&2
+      exit 1
+    fi
+    echo "$*" | grep -q -- '-t private' || {
+      echo "find-key must request private keys: $*" >&2
+      exit 1
+    }
+    want_hash=""
+    want_label=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "-a" ]; then want_hash="$arg"; fi
+      if [ "$prev" = "-l" ]; then want_label="$arg"; fi
+      prev="$arg"
+    done
+    stored=""
+    if [ -f "${state_file}.pubhash" ]; then
+      stored=$(cat "${state_file}.pubhash")
+    fi
+    if [ -n "$want_hash" ]; then
+      if [ "${FAKE_FIND_KEY_A_MISS:-}" = "1" ]; then
+        exit 1
+      fi
+      if [ -n "$stored" ] && [ "$(echo "$want_hash" | tr '[:lower:]' '[:upper:]')" != "$stored" ]; then
+        echo "find-key -a got $want_hash, want $stored" >&2
+        exit 1
+      fi
+    fi
+    if [ -n "$want_label" ] && [ "$want_label" != "proto-mcp local signing" ]; then
+      exit 1
+    fi
     echo 'keychain: "login.keychain-db"'
     echo 'class: "keys"'
     echo 'attributes:'
     echo '    "labl"<blob>="proto-mcp local signing"'
-    echo '    "atag"<blob>=0xABCD  "imported-key-label"'
+    if [ -n "$stored" ]; then
+      echo "    \"klbl\"<blob>=0x${stored}"
+    fi
     exit 0
     ;;
   set-key-partition-list|add-trusted-cert)
@@ -284,6 +335,21 @@ func TestCertScriptCreatesPairedIdentity(t *testing.T) {
 	if !strings.Contains(log, "find-identity") || !strings.Contains(log, "-v") {
 		t.Fatalf("script must verify with find-identity -v, log:\n%s", log)
 	}
+	if !strings.Contains(log, "find-key") {
+		t.Fatalf("script must look up the imported private key, log:\n%s", log)
+	}
+	pub := pubkeyHash(t, filepath.Join(capture, "cert.pem"))
+	if !strings.Contains(strings.ToUpper(log), "-A "+pub) && !findKeyPassedHash(log, pub) {
+		t.Fatalf("find-key must receive the computed public-key hash %s, log:\n%s", pub, log)
+	}
+	passBytes, err := os.ReadFile(filepath.Join(capture, "p12.pass"))
+	if err != nil {
+		t.Fatal("import did not capture the throwaway passphrase")
+	}
+	pass := strings.TrimSpace(string(passBytes))
+	if pass == "" || strings.Contains(out, pass) {
+		t.Fatalf("throwaway passphrase must not appear in script output")
+	}
 
 	if _, err := os.Stat(filepath.Join(capture, "cert.pem")); err != nil {
 		t.Fatal("import did not capture cert.pem")
@@ -310,6 +376,8 @@ func TestCertScriptCreatesPairedIdentity(t *testing.T) {
 
 func TestCertScriptExistingIdentityPrintsSHA1(t *testing.T) {
 	env, logFile := certEnv(t, "present")
+	codesignLog := filepath.Join(t.TempDir(), "codesign.log")
+	env = append(env, "FAKE_CODESIGN_LOG="+codesignLog)
 	out, err := runCertScript(t, env)
 	if err != nil {
 		t.Fatalf("existing identity should exit 0: %v\n%s", err, out)
@@ -320,6 +388,94 @@ func TestCertScriptExistingIdentityPrintsSHA1(t *testing.T) {
 	log := readLog(t, logFile)
 	if strings.Contains(log, "import ") {
 		t.Fatalf("must not overwrite an existing identity:\n%s", log)
+	}
+	if !strings.Contains(log, "find-identity") || !strings.Contains(log, "-v") {
+		t.Fatalf("existing identity path must verify with find-identity -v:\n%s", log)
+	}
+	cs := readLog(t, codesignLog)
+	if !strings.Contains(cs, "--sign "+fixtureSHA1) {
+		t.Fatalf("existing identity path must run the codesign probe, log: %s", cs)
+	}
+}
+
+func TestCertScriptExistingIdentityFailedVerifyExitsNonZero(t *testing.T) {
+	env, _ := certEnv(t, "present")
+	env = append(env, "FAKE_VERIFY_FAIL=1")
+	out, err := runCertScript(t, env)
+	if err == nil {
+		t.Fatalf("existing identity that fails verification must exit non-zero:\n%s", out)
+	}
+	if !strings.Contains(out, "delete-identity -Z ") {
+		t.Fatalf("recovery must include delete-by-SHA-1:\n%s", out)
+	}
+}
+
+func TestCertScriptRerunAfterFailedVerifyExitsNonZero(t *testing.T) {
+	env, _ := certEnv(t, "empty")
+	env = append(env, "FAKE_VERIFY_FAIL=1")
+	out, err := runCertScript(t, env)
+	if err == nil {
+		t.Fatalf("first run must fail verification:\n%s", out)
+	}
+	out, err = runCertScript(t, env)
+	if err == nil {
+		t.Fatalf("re-run after failed verification must exit non-zero:\n%s", out)
+	}
+}
+
+func TestCertScriptVerifyFlag(t *testing.T) {
+	env, logFile := certEnv(t, "present")
+	codesignLog := filepath.Join(t.TempDir(), "codesign.log")
+	env = append(env, "FAKE_CODESIGN_LOG="+codesignLog)
+	root := repoRoot(t)
+	cmd := exec.Command("bash", filepath.Join(root, "scripts", "make-local-signing-cert.sh"), "--verify")
+	cmd.Dir = root
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("--verify should succeed for a valid identity: %v\n%s", err, out)
+	}
+	log := readLog(t, logFile)
+	if strings.Contains(log, "import ") {
+		t.Fatalf("--verify must not import:\n%s", log)
+	}
+	if !strings.Contains(log, "find-identity") || !strings.Contains(log, "-v") {
+		t.Fatalf("--verify must run find-identity -v:\n%s", log)
+	}
+	cs := readLog(t, codesignLog)
+	if !strings.Contains(cs, "--sign "+fixtureSHA1) {
+		t.Fatalf("--verify must run the codesign probe, log: %s", cs)
+	}
+}
+
+func TestCertScriptExistingIdentityCodesignProbeFailureExitsNonZero(t *testing.T) {
+	env, _ := certEnv(t, "present")
+	env = append(env, "FAKE_CODESIGN_FAIL=1")
+	out, err := runCertScript(t, env)
+	if err == nil {
+		t.Fatalf("existing identity codesign probe failure must exit non-zero:\n%s", out)
+	}
+	if !strings.Contains(out, "delete-identity -Z ") {
+		t.Fatalf("recovery must include delete-by-SHA-1:\n%s", out)
+	}
+}
+
+func TestCertScriptFindKeyFallback(t *testing.T) {
+	env, logFile := certEnv(t, "empty")
+	env = append(env, "FAKE_FIND_KEY_A_MISS=1")
+	out, err := runCertScript(t, env)
+	if err != nil {
+		t.Fatalf("fallback key lookup should succeed: %v\n%s", err, out)
+	}
+	if !strings.Contains(strings.ToLower(out), "fallback") && !strings.Contains(out, "enumerate") && !strings.Contains(out, "friendly") {
+		t.Fatalf("script must print which key lookup succeeded:\n%s", out)
+	}
+	log := readLog(t, logFile)
+	if !strings.Contains(log, "find-key") {
+		t.Fatalf("expected find-key calls:\n%s", log)
+	}
+	if !findKeyEnumeratedPrivate(log) {
+		t.Fatalf("fallback must enumerate private keys when -a misses, log:\n%s", log)
 	}
 }
 
@@ -411,6 +567,8 @@ func TestCertScriptSourceHygiene(t *testing.T) {
 		"-passout",
 		"file:",
 		"SHA-1",
+		"--verify",
+		"umask 077",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("cert script missing %q", want)
@@ -640,6 +798,9 @@ func TestDocsCoverLocalSigning(t *testing.T) {
 	if !strings.Contains(strings.ToLower(s), "throwaway") && !strings.Contains(s, "PKCS#12") && !strings.Contains(s, "p12") {
 		t.Error("security.md must document the ephemeral p12 passphrase visibility")
 	}
+	if !strings.Contains(s, "mode-600") && !strings.Contains(s, "0600") && !strings.Contains(s, "mode 600") {
+		t.Error("security.md must note the mode-600 passphrase file is readable by same-user processes until exit")
+	}
 	if strings.Contains(string(setup), "build all 4 binaries unsigned") {
 		t.Error("signing-setup.md still says make all builds unsigned")
 	}
@@ -711,6 +872,41 @@ func partitionLines(log string) string {
 		}
 	}
 	return b.String()
+}
+
+func pubkeyHash(t *testing.T, certPath string) string {
+	t.Helper()
+	cmd := exec.Command("bash", "-c", `openssl x509 -in "$1" -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha1 | awk '{print toupper($NF)}'`, "hash", certPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("pubkey hash: %v\n%s", err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func findKeyEnumeratedPrivate(log string) bool {
+	for _, line := range strings.Split(log, "\n") {
+		if !strings.Contains(line, "find-key") {
+			continue
+		}
+		if strings.Contains(line, "-t private") && !strings.Contains(line, " -a ") {
+			return true
+		}
+	}
+	return false
+}
+
+func findKeyPassedHash(log, hash string) bool {
+	hash = strings.ToUpper(hash)
+	for _, line := range strings.Split(log, "\n") {
+		if !strings.Contains(line, "find-key") {
+			continue
+		}
+		if strings.Contains(strings.ToUpper(line), hash) {
+			return true
+		}
+	}
+	return false
 }
 
 func assertLocalCert(t *testing.T, certPath string) {

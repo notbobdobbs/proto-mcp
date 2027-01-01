@@ -11,10 +11,12 @@
 # deletes or overwrites an existing certificate or identity.
 #
 # States:
-#   * one paired identity: print its SHA-1 and exit 0
+#   * one paired identity: verify it, print its SHA-1, and exit 0
+#     only if find-identity -v and a codesign probe both succeed
 #   * exact-name certificate with no private key: print recovery,
 #     including delete-certificate -Z <SHA-1>, and exit non-zero
 #   * more than one exact-name identity: refuse and exit non-zero
+# --verify runs only that verification.
 #
 # PKCS#12 import: openssl reads the wrapping passphrase from a file
 # in the mode-700 temp dir (-passout file:). security import can take
@@ -34,11 +36,20 @@
 #
 # Usage:
 #   ./scripts/make-local-signing-cert.sh
+#   ./scripts/make-local-signing-cert.sh --verify
 
 set -euo pipefail
+umask 077
 
 IDENTITY='proto-mcp local signing'
 KEYCHAIN="${HOME}/Library/Keychains/login.keychain-db"
+VERIFY_ONLY=0
+if [ "${1:-}" = "--verify" ]; then
+	VERIFY_ONLY=1
+elif [ "${1:-}" != "" ]; then
+	echo "usage: $0 [--verify]" >&2
+	exit 2
+fi
 
 if ! command -v openssl >/dev/null 2>&1; then
 	echo "error: openssl is required to create the local signing certificate." >&2
@@ -91,6 +102,7 @@ list_exact_cert_hashes() {
 	local raw="${workdir}/find-certs.txt"
 	local pemdir="${workdir}/found-certs"
 	mkdir -p "${pemdir}"
+	chmod 700 "${pemdir}"
 	rm -f "${pemdir}"/*.pem
 	security find-certificate -a -c "${IDENTITY}" -Z -p "${KEYCHAIN}" >"${raw}" 2>/dev/null || true
 	awk -v dir="${pemdir}" '
@@ -121,19 +133,13 @@ list_exact_identity_hashes() {
 	else
 		raw="$(security find-identity -p codesigning "${KEYCHAIN}" 2>/dev/null || true)"
 	fi
-	printf '%s\n' "${raw}" | awk -v want="${IDENTITY}" '
-		{
-			hash=""
-			name=""
-			if (match($0, /[0-9A-Fa-f]{40}/)) {
-				hash=toupper(substr($0, RSTART, RLENGTH))
-			}
-			if (match($0, /"[^"]*"/)) {
-				name=substr($0, RSTART+1, RLENGTH-2)
-			}
-			if (hash != "" && name == want) print hash
-		}
-	'
+	printf '%s\n' "${raw}" | while IFS= read -r line; do
+		if [[ "${line}" =~ ^[[:space:]]*[0-9]+\)[[:space:]]([0-9A-Fa-f]{40})[[:space:]]\"([^\"]+)\" ]]; then
+			if [ "${BASH_REMATCH[2]}" = "${IDENTITY}" ]; then
+				printf '%s\n' "${BASH_REMATCH[1]}" | tr '[:lower:]' '[:upper:]'
+			fi
+		fi
+	done
 }
 
 count_lines() {
@@ -192,20 +198,103 @@ pubkey_hash() {
 	openssl dgst -sha1 "${der}" 2>/dev/null | awk '{ print toupper($NF) }'
 }
 
-key_label_for_hash() {
+labels_in_find_key() {
+	sed -n 's/.*"labl"<blob>="\([^"]*\)".*/\1/p' "$1"
+}
+
+# Resolve the imported private key. Prefer the application-label hash.
+# If that lookup is empty, enumerate private keys and match the
+# public-key hash attribute, then the PKCS#12 friendly name.
+# Sets KEY_LABEL and KEY_LOOKUP. Returns 1 if none, 2 if ambiguous.
+resolve_imported_key() {
 	local want="$1"
 	local raw="${workdir}/find-key.txt"
+	local labels count
+	KEY_LABEL=""
+	KEY_LOOKUP=""
+
 	security find-key -a "${want}" -t private "${KEYCHAIN}" >"${raw}" 2>/dev/null || true
-	# macOS stores the human label in "labl". Use whatever it actually set.
-	sed -n 's/.*"labl"<blob>="\([^"]*\)".*/\1/p' "${raw}" | head -n 1
+	labels="$(labels_in_find_key "${raw}")"
+	count="$(count_lines "${labels}")"
+	if [ "${count}" -eq 1 ]; then
+		KEY_LABEL="$(printf '%s\n' "${labels}" | awk 'NF { print; exit }')"
+		KEY_LOOKUP="application-label hash"
+		return 0
+	fi
+	if [ "${count}" -gt 1 ]; then
+		return 2
+	fi
+
+	security find-key -t private "${KEYCHAIN}" >"${raw}" 2>/dev/null || true
+	labels="$(awk -v want="$(printf '%s' "${want}" | tr '[:lower:]' '[:upper:]')" '
+		BEGIN { RS=""; IGNORECASE=1 }
+		index(toupper($0), want) {
+			if (match($0, /"labl"<blob>="[^"]+"/)) {
+				lab=substr($0, RSTART, RLENGTH)
+				sub(/^"labl"<blob>="/, "", lab)
+				sub(/"$/, "", lab)
+				print lab
+			}
+		}
+	' "${raw}")"
+	count="$(count_lines "${labels}")"
+	if [ "${count}" -eq 1 ]; then
+		KEY_LABEL="$(printf '%s\n' "${labels}" | awk 'NF { print; exit }')"
+		KEY_LOOKUP="fallback enumeration"
+		return 0
+	fi
+	if [ "${count}" -gt 1 ]; then
+		return 2
+	fi
+
+	security find-key -l "${IDENTITY}" -t private "${KEYCHAIN}" >"${raw}" 2>/dev/null || true
+	labels="$(labels_in_find_key "${raw}")"
+	count="$(count_lines "${labels}")"
+	if [ "${count}" -eq 1 ]; then
+		KEY_LABEL="$(printf '%s\n' "${labels}" | awk 'NF { print; exit }')"
+		KEY_LOOKUP="fallback friendly name"
+		return 0
+	fi
+	if [ "${count}" -gt 1 ]; then
+		return 2
+	fi
+	return 1
+}
+
+# Same check for create, re-run, and --verify: exactly this SHA-1 is a
+# valid codesigning identity in the login keychain, and codesign can
+# sign a throwaway file with it.
+verify_identity() {
+	local sha="$1"
+	local valid_hashes valid_count probe
+	valid_hashes="$(list_exact_identity_hashes -v)"
+	valid_count="$(count_lines "${valid_hashes}")"
+	if [ "${valid_count}" -ne 1 ] || ! printf '%s\n' "${valid_hashes}" | grep -Fx "${sha}" >/dev/null; then
+		echo "  find-identity -v -p codesigning did not list exactly one identity with SHA-1 ${sha}." >&2
+		return 1
+	fi
+	probe="${workdir}/codesign-probe"
+	if [ -x /usr/bin/true ]; then
+		cp /usr/bin/true "${probe}"
+	elif [ -x /bin/true ]; then
+		cp /bin/true "${probe}"
+	else
+		printf 'probe\n' >"${probe}"
+	fi
+	chmod 700 "${probe}"
+	if ! codesign --force --sign "${sha}" "${probe}" >/dev/null 2>"${workdir}/codesign.err"; then
+		echo "  Test codesign --sign ${sha} failed." >&2
+		return 1
+	fi
+	return 0
 }
 
 recovery_after_import() {
 	local sha="$1"
-	echo "error: the new identity did not verify." >&2
+	echo "error: the identity did not verify." >&2
 	echo "  This script will not delete anything automatically." >&2
 	if [ -n "${sha}" ]; then
-		echo "  If a leftover certificate remains, remove it by SHA-1:" >&2
+		echo "  Remove it by SHA-1, then re-run this script:" >&2
 		echo "    security delete-certificate -Z ${sha} ${KEYCHAIN}" >&2
 		echo "    security delete-identity -Z ${sha} ${KEYCHAIN}" >&2
 	fi
@@ -225,9 +314,19 @@ fi
 
 if [ "${identity_count}" -eq 1 ]; then
 	sha="$(printf '%s\n' "${identity_hashes}" | awk 'NF { print; exit }')"
+	if ! verify_identity "${sha}"; then
+		recovery_after_import "${sha}"
+		exit 1
+	fi
 	echo "Identity \"${IDENTITY}\" already exists."
 	echo "SHA-1: ${sha}"
 	exit 0
+fi
+
+if [ "${VERIFY_ONLY}" -eq 1 ]; then
+	echo "error: no identity named \"${IDENTITY}\" is in the login Keychain." >&2
+	echo "  Create it with: scripts/make-local-signing-cert.sh" >&2
+	exit 1
 fi
 
 if [ "${cert_count}" -ge 1 ]; then
@@ -304,12 +403,18 @@ p12pass=""
 
 created_sha="$(cert_sha1 "${cert_pem}")"
 app_label="$(pubkey_hash "${cert_pem}")"
-key_label="$(key_label_for_hash "${app_label}")"
-if [ -z "${key_label}" ]; then
+key_status=0
+resolve_imported_key "${app_label}" || key_status=$?
+if [ "${key_status}" -ne 0 ] || [ -z "${KEY_LABEL}" ]; then
 	recovery_after_import "${created_sha}"
-	echo "  Could not find the imported private key by its public-key hash." >&2
+	if [ "${key_status}" -eq 2 ]; then
+		echo "  More than one private key matched the imported identity." >&2
+	else
+		echo "  Could not find the imported private key." >&2
+	fi
 	exit 1
 fi
+echo "Key lookup succeeded via ${KEY_LOOKUP}."
 
 # Partition list on that exact key. apple: is required for Apple-signed
 # /usr/bin/codesign. No -k: security prompts for the keychain password.
@@ -317,7 +422,7 @@ if ! security set-key-partition-list \
 	-S apple:,codesign: \
 	-s \
 	-t private \
-	-l "${key_label}" \
+	-l "${KEY_LABEL}" \
 	-a "${app_label}" \
 	"${KEYCHAIN}" \
 	>/dev/null; then
@@ -332,26 +437,8 @@ if ! security add-trusted-cert -p codeSign -k "${KEYCHAIN}" "${cert_pem}"; then
 	echo "  find \"${IDENTITY}\", and set Code Signing to Always Trust." >&2
 fi
 
-valid_hashes="$(list_exact_identity_hashes -v)"
-valid_count="$(count_lines "${valid_hashes}")"
-if [ "${valid_count}" -ne 1 ] || ! printf '%s\n' "${valid_hashes}" | grep -Fx "${created_sha}" >/dev/null; then
+if ! verify_identity "${created_sha}"; then
 	recovery_after_import "${created_sha}"
-	echo "  find-identity -v -p codesigning did not list exactly one identity with SHA-1 ${created_sha}." >&2
-	exit 1
-fi
-
-probe="${workdir}/codesign-probe"
-if [ -x /usr/bin/true ]; then
-	cp /usr/bin/true "${probe}"
-elif [ -x /bin/true ]; then
-	cp /bin/true "${probe}"
-else
-	printf 'probe\n' >"${probe}"
-fi
-chmod 700 "${probe}"
-if ! codesign --force --sign "${created_sha}" "${probe}" >/dev/null 2>"${workdir}/codesign.err"; then
-	recovery_after_import "${created_sha}"
-	echo "  Test codesign --sign ${created_sha} failed." >&2
 	exit 1
 fi
 
