@@ -47,23 +47,27 @@ var systemLabelIDs = map[string]string{
 }
 
 var systemLabelNames = map[string]string{
-	"inbox":         gpa.InboxLabel,
-	"all drafts":    gpa.AllDraftsLabel,
-	"alldrafts":     gpa.AllDraftsLabel,
-	"all sent":      gpa.AllSentLabel,
-	"allsent":       gpa.AllSentLabel,
-	"trash":         gpa.TrashLabel,
-	"spam":          gpa.SpamLabel,
-	"all mail":      gpa.AllMailLabel,
-	"allmail":       gpa.AllMailLabel,
-	"archive":       gpa.ArchiveLabel,
-	"sent":          gpa.SentLabel,
-	"drafts":        gpa.DraftsLabel,
-	"outbox":        gpa.OutboxLabel,
-	"starred":       gpa.StarredLabel,
-	"scheduled":     gpa.AllScheduledLabel,
-	"all scheduled": gpa.AllScheduledLabel,
-	"snoozed":       "snoozed",
+	"inbox":           gpa.InboxLabel,
+	"all drafts":      gpa.AllDraftsLabel,
+	"alldrafts":       gpa.AllDraftsLabel,
+	"all sent":        gpa.AllSentLabel,
+	"allsent":         gpa.AllSentLabel,
+	"trash":           gpa.TrashLabel,
+	"spam":            gpa.SpamLabel,
+	"all mail":        gpa.AllMailLabel,
+	"allmail":         gpa.AllMailLabel,
+	"archive":         gpa.ArchiveLabel,
+	"sent":            gpa.SentLabel,
+	"drafts":          gpa.DraftsLabel,
+	"outbox":          gpa.OutboxLabel,
+	"starred":         gpa.StarredLabel,
+	"scheduled":       gpa.AllScheduledLabel,
+	"all scheduled":   gpa.AllScheduledLabel,
+	"snoozed":         "16",
+	"almost all mail": "15",
+	"almostallmail":   "15",
+	"soft deleted":    "40",
+	"softdeleted":     "40",
 }
 
 func FilingRefused(ctx context.Context, st *store.Store, tool string, args json.RawMessage) error {
@@ -131,6 +135,17 @@ func CRUDRefused(ctx context.Context, st *store.Store, tool string, args json.Ra
 	}
 	switch tool {
 	case "labels_create":
+		var in struct {
+			ParentID string `json:"parent_id"`
+		}
+		_ = json.Unmarshal(args, &in)
+		parent := strings.TrimSpace(in.ParentID)
+		if parent == "" {
+			return nil
+		}
+		if !mirroredUserLabel(ctx, st, parent) {
+			return fmt.Errorf("labels_create refused: parent_id %q is not a user label in the local mirror", parent)
+		}
 		return nil
 	case "folders_create":
 		var in struct {
@@ -147,11 +162,16 @@ func CRUDRefused(ctx context.Context, st *store.Store, tool string, args json.Ra
 		return nil
 	case "labels_update":
 		var in struct {
-			ID string `json:"id"`
+			ID       string `json:"id"`
+			ParentID string `json:"parent_id"`
 		}
 		_ = json.Unmarshal(args, &in)
 		if !mirroredUserLabel(ctx, st, strings.TrimSpace(in.ID)) {
 			return fmt.Errorf("labels_update refused: id %q is not a user label in the local mirror", in.ID)
+		}
+		parent := strings.TrimSpace(in.ParentID)
+		if parent != "" && !mirroredUserLabel(ctx, st, parent) {
+			return fmt.Errorf("labels_update refused: parent_id %q is not a user label in the local mirror", parent)
 		}
 		return nil
 	case "folders_update":
@@ -203,6 +223,9 @@ func CanonicalFilingArgs(tool string, args json.RawMessage) json.RawMessage {
 		if err := json.Unmarshal(args, &in); err != nil {
 			return args
 		}
+		if id, _ := in["message_id"].(string); id != "" {
+			in["message_id"] = strings.TrimSpace(id)
+		}
 		dest, _ := in["destination"].(string)
 		in["destination"] = canonicalMoveDest(dest)
 		out, err := json.Marshal(in)
@@ -214,6 +237,9 @@ func CanonicalFilingArgs(tool string, args json.RawMessage) json.RawMessage {
 		var in map[string]any
 		if err := json.Unmarshal(args, &in); err != nil {
 			return args
+		}
+		if msgID, _ := in["message_id"].(string); msgID != "" {
+			in["message_id"] = strings.TrimSpace(msgID)
 		}
 		id, _ := in["label_id"].(string)
 		in["label_id"] = canonicalLabelID(id)
@@ -240,13 +266,45 @@ func mirroredMessage(ctx context.Context, st *store.Store, tool, id string) (sto
 }
 
 func refuseSpamOrTrash(tool string, m store.Message) error {
-	switch strings.ToLower(m.Folder) {
+	switch strings.ToLower(strings.TrimSpace(m.Folder)) {
 	case "spam":
 		return fmt.Errorf("%s refused: the message is in Spam", tool)
 	case "trash":
 		return fmt.Errorf("%s refused: the message is in Trash", tool)
 	}
 	return nil
+}
+
+// RecheckMoveOnMessage repeats the HTTP mail_move guards against the
+// mirror row the handler just read, immediately before the Proton call.
+func RecheckMoveOnMessage(ctx context.Context, st *store.Store, msg store.Message, dest string) error {
+	if err := refuseSpamOrTrash("mail_move", msg); err != nil {
+		return err
+	}
+	dest = strings.TrimSpace(dest)
+	if dest == "" {
+		return errors.New("mail_move refused: destination is required")
+	}
+	if allowedMoveDest(ctx, st, dest) {
+		return nil
+	}
+	return fmt.Errorf("mail_move refused: destination %q is not allowed on the remote door", dest)
+}
+
+// RecheckLabelOnMessage repeats the HTTP mail_label guards against the
+// mirror row the handler just read, immediately before the Proton call.
+func RecheckLabelOnMessage(ctx context.Context, st *store.Store, msg store.Message, labelID string) error {
+	if err := refuseSpamOrTrash("mail_label", msg); err != nil {
+		return err
+	}
+	id := strings.TrimSpace(labelID)
+	if id == "" {
+		return errors.New("mail_label refused: label_id is required")
+	}
+	if allowedRemoteLabel(ctx, st, id) {
+		return nil
+	}
+	return fmt.Errorf("mail_label refused: label %q is not allowed on the remote door", id)
 }
 
 func allowedMoveDest(ctx context.Context, st *store.Store, dest string) bool {
@@ -265,6 +323,9 @@ func allowedRemoteLabel(ctx context.Context, st *store.Store, id string) bool {
 
 func systemNameOrID(value string) (string, bool) {
 	trim := strings.TrimSpace(value)
+	if purelyNumericID(trim) {
+		return trim, true
+	}
 	if _, ok := systemLabelIDs[trim]; ok {
 		return trim, true
 	}
@@ -272,6 +333,18 @@ func systemNameOrID(value string) (string, bool) {
 		return id, true
 	}
 	return "", false
+}
+
+func purelyNumericID(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func canonicalMoveDest(dest string) string {
@@ -318,12 +391,16 @@ func mirroredUserFolder(ctx context.Context, st *store.Store, id string) bool {
 }
 
 // FilingCap is the persistent daily counter of remote mail_move and
-// mail_label calls. Local midnight starts a new day.
+// mail_label calls. Local midnight starts a new day. A missing file
+// is a fresh start only on first-ever creation; any later read or
+// parse error fails closed.
 type FilingCap struct {
-	path string
-	now  func() time.Time
-	mu   sync.Mutex
-	st   filingState
+	path    string
+	now     func() time.Time
+	mu      sync.Mutex
+	st      filingState
+	loadErr error
+	broken  error
 
 	Prompt func(context.Context, string, string) error
 	Notify func(string) error
@@ -345,6 +422,13 @@ func NewFilingCap(path string, now func() time.Time) *FilingCap {
 	c.loadLocked()
 	c.mu.Unlock()
 	return c
+}
+
+func filingCreatedPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	return path + ".created"
 }
 
 func FilingStatePath(configPath string) string {
@@ -385,29 +469,55 @@ func (c *FilingCap) Authorize(ctx context.Context, prompt func(context.Context, 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.readyLocked(); err != nil {
+		return err
+	}
 	c.rollLocked()
 	if c.st.Paused {
 		return errors.New("remote mail_move and mail_label are paused until local midnight")
 	}
-	if c.st.Count < c.st.Allowance {
-		return nil
+	if c.st.Count >= c.st.Allowance {
+		if err := c.promptForMoreLocked(ctx, prompt, notify); err != nil {
+			return err
+		}
 	}
+	c.st.Count++
+	if err := c.saveLocked(); err != nil {
+		c.st.Count--
+		c.broken = fmt.Errorf("remote filing counter could not be saved: %w", err)
+		return c.broken
+	}
+	return nil
+}
+
+func (c *FilingCap) promptForMoreLocked(ctx context.Context, prompt func(context.Context, string, string) error, notify func(string) error) error {
 	text := fmt.Sprintf("Grok Bot has filed %d messages today. Allow 300 more?", c.st.Count)
 	if notify != nil {
 		_ = notify(text)
 	}
+	paused := errors.New("remote mail_move and mail_label are paused until local midnight")
 	if prompt == nil {
-		c.st.Paused = true
-		_ = c.saveLocked()
-		return errors.New("remote mail_move and mail_label are paused until local midnight")
+		return c.pauseLocked(paused)
 	}
 	if err := prompt(ctx, "Approve remote filing?", text); err != nil {
-		c.st.Paused = true
-		_ = c.saveLocked()
-		return errors.New("remote mail_move and mail_label are paused until local midnight")
+		return c.pauseLocked(paused)
 	}
 	c.st.Allowance += filingStep
-	return c.saveLocked()
+	if err := c.saveLocked(); err != nil {
+		c.st.Allowance -= filingStep
+		c.broken = fmt.Errorf("remote filing counter could not be saved: %w", err)
+		return c.broken
+	}
+	return nil
+}
+
+func (c *FilingCap) pauseLocked(paused error) error {
+	c.st.Paused = true
+	if err := c.saveLocked(); err != nil {
+		c.broken = fmt.Errorf("remote filing pause could not be saved: %w", err)
+		return paused
+	}
+	return paused
 }
 
 func (c *FilingCap) RecordSuccess(_ string) error {
@@ -416,9 +526,42 @@ func (c *FilingCap) RecordSuccess(_ string) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.rollLocked()
-	c.st.Count++
-	return c.saveLocked()
+	if err := c.readyLocked(); err != nil {
+		return err
+	}
+	if err := c.saveLocked(); err != nil {
+		c.broken = fmt.Errorf("remote filing counter could not be saved: %w", err)
+		return c.broken
+	}
+	return nil
+}
+
+// Release returns a reserved slot after a remote move or label fails.
+func (c *FilingCap) Release(_ string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.loadErr != nil {
+		return
+	}
+	if c.st.Count > 0 {
+		c.st.Count--
+	}
+	if err := c.saveLocked(); err != nil {
+		c.broken = fmt.Errorf("remote filing counter could not be saved: %w", err)
+	}
+}
+
+func (c *FilingCap) readyLocked() error {
+	if c.loadErr != nil {
+		return c.loadErr
+	}
+	if c.broken != nil {
+		return c.broken
+	}
+	return nil
 }
 
 func (c *FilingCap) rollLocked() {
@@ -436,23 +579,48 @@ func (c *FilingCap) loadLocked() {
 	if c.path == "" {
 		return
 	}
+	created := filingCreatedPath(c.path)
+	_, markerErr := os.Stat(created)
 	data, err := os.ReadFile(c.path)
-	if err != nil {
-		return
+	switch {
+	case err == nil:
+		var st filingState
+		if err := json.Unmarshal(data, &st); err != nil {
+			c.loadErr = errors.New("remote filing counter is corrupt; remote mail_move and mail_label are refused")
+			return
+		}
+		if os.IsNotExist(markerErr) {
+			if err := os.WriteFile(created, []byte("created\n"), 0o600); err != nil {
+				c.loadErr = fmt.Errorf("remote filing counter marker could not be written: %w", err)
+				return
+			}
+		}
+		day := c.now().In(time.Local).Format("2006-01-02")
+		if st.Day != day {
+			c.st = filingState{Day: day, Allowance: filingStep}
+			if err := c.saveLocked(); err != nil {
+				c.loadErr = fmt.Errorf("remote filing counter could not be saved: %w", err)
+			}
+			return
+		}
+		if st.Allowance <= 0 {
+			st.Allowance = filingStep
+		}
+		c.st = st
+	case os.IsNotExist(err) && os.IsNotExist(markerErr):
+		c.rollLocked()
+		if err := c.saveLocked(); err != nil {
+			c.loadErr = fmt.Errorf("remote filing counter could not be created: %w", err)
+			return
+		}
+		if err := os.WriteFile(created, []byte("created\n"), 0o600); err != nil {
+			c.loadErr = fmt.Errorf("remote filing counter marker could not be written: %w", err)
+		}
+	case os.IsNotExist(err):
+		c.loadErr = errors.New("remote filing counter file is missing; remote mail_move and mail_label are refused")
+	default:
+		c.loadErr = fmt.Errorf("remote filing counter is unreadable: %w", err)
 	}
-	var st filingState
-	if err := json.Unmarshal(data, &st); err != nil {
-		return
-	}
-	day := c.now().In(time.Local).Format("2006-01-02")
-	if st.Day != day {
-		c.st = filingState{Day: day, Allowance: filingStep}
-		return
-	}
-	if st.Allowance <= 0 {
-		st.Allowance = filingStep
-	}
-	c.st = st
 }
 
 func (c *FilingCap) saveLocked() error {

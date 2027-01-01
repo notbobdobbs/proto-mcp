@@ -6,9 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/just-an-oldsalt/proto-mcp/internal/mcp"
 	"github.com/just-an-oldsalt/proto-mcp/internal/store"
 )
 
@@ -43,6 +46,9 @@ func TestRemoteMoveDestinations(t *testing.T) {
 	seedInbox(t, st, "msg-1", "inbox")
 	seedLabel(t, st, "user-folder-1", "Receipts", 3)
 	seedLabel(t, st, "user-label-1", "Bills", 1)
+	for _, id := range []string{"15", "16", "20", "40", "99"} {
+		seedLabel(t, st, id, "numeric-"+id, 3)
+	}
 
 	allowed := []string{"inbox", "Inbox", "INBOX", "archive", "Archive", "ARCHIVE", "0", "6", "user-folder-1"}
 	for _, dest := range allowed {
@@ -65,6 +71,9 @@ func TestRemoteMoveDestinations(t *testing.T) {
 		"user-label-1",
 		"missing-folder",
 		"all drafts", "All Sent",
+		"15", "16", "20", "40", "99",
+		"almost all mail", "Almost All Mail",
+		"soft deleted", "Soft Deleted",
 	}
 	for _, dest := range rejected {
 		args, _ := json.Marshal(map[string]string{"message_id": "msg-1", "destination": dest})
@@ -79,6 +88,9 @@ func TestRemoteLabelIDs(t *testing.T) {
 	seedInbox(t, st, "msg-1", "inbox")
 	seedLabel(t, st, "user-label-1", "Bills", 1)
 	seedLabel(t, st, "user-folder-1", "Receipts", 3)
+	for _, id := range []string{"15", "16", "20", "40", "99"} {
+		seedLabel(t, st, id, "numeric-"+id, 1)
+	}
 
 	allowed := []string{"user-label-1", "10", "starred", "Starred", "STARRED"}
 	for _, id := range allowed {
@@ -101,6 +113,9 @@ func TestRemoteLabelIDs(t *testing.T) {
 		"snoozed", "Snoozed",
 		"user-folder-1",
 		"missing-label",
+		"15", "16", "20", "40", "99",
+		"almost all mail", "Almost All Mail",
+		"soft deleted", "Soft Deleted",
 	}
 	for _, id := range rejected {
 		args, _ := json.Marshal(map[string]string{"message_id": "msg-1", "label_id": id, "action": "add"})
@@ -160,6 +175,7 @@ func TestRemoteCRUDMirrorGuards(t *testing.T) {
 		args string
 	}{
 		{"labels_create", `{"name":"New"}`},
+		{"labels_create", `{"name":"Child","parent_id":"user-label-1"}`},
 		{"folders_create", `{"name":"New"}`},
 		{"folders_create", `{"name":"Child","parent_id":"user-folder-1"}`},
 		{"labels_update", `{"id":"user-label-1","name":"Paid"}`},
@@ -187,6 +203,11 @@ func TestRemoteCRUDMirrorGuards(t *testing.T) {
 		{"folders_create", `{"name":"Child","parent_id":"0"}`},
 		{"folders_create", `{"name":"Child","parent_id":"user-label-1"}`},
 		{"folders_create", `{"name":"Child","parent_id":"missing"}`},
+		{"labels_create", `{"name":"Child","parent_id":"3"}`},
+		{"labels_create", `{"name":"Child","parent_id":"user-folder-1"}`},
+		{"labels_create", `{"name":"Child","parent_id":"missing"}`},
+		{"labels_update", `{"id":"user-label-1","name":"Paid","parent_id":"3"}`},
+		{"labels_update", `{"id":"user-label-1","parent_id":"user-folder-1"}`},
 	}
 	for _, tc := range bad {
 		if err := CRUDRefused(context.Background(), st, tc.tool, json.RawMessage(tc.args)); err == nil {
@@ -355,5 +376,245 @@ func TestFilingAuditOmitsBodiesAndAddresses(t *testing.T) {
 	}
 	if strings.Contains(line, "@") {
 		t.Fatalf("audit line contained an address: %s", line)
+	}
+}
+
+func TestRemoteMoveAndLabelRefuseTrimmedSpamTrashFolders(t *testing.T) {
+	st := filingStore(t)
+	seedInbox(t, st, "padded-trash", " Trash")
+	seedInbox(t, st, "padded-spam", " SPAM ")
+	seedLabel(t, st, "user-label-1", "Bills", 1)
+
+	cases := []struct {
+		name string
+		fn   func(json.RawMessage) error
+		args string
+		want string
+	}{
+		{"move padded trash", func(a json.RawMessage) error { return MoveRefused(context.Background(), st, a) },
+			`{"message_id":"padded-trash","destination":"inbox"}`, "Trash"},
+		{"label padded spam", func(a json.RawMessage) error { return LabelRefused(context.Background(), st, a) },
+			`{"message_id":"padded-spam","label_id":"user-label-1","action":"add"}`, "Spam"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.fn(json.RawMessage(tc.args))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCanonicalFilingArgsTrimsMessageID(t *testing.T) {
+	st := filingStore(t)
+	seedInbox(t, st, "msg-1", "inbox")
+	args := json.RawMessage(`{"message_id":" msg-1 ","destination":"archive"}`)
+	if err := MoveRefused(context.Background(), st, args); err != nil {
+		t.Fatalf("guard refused a trimmed-equivalent id: %v", err)
+	}
+	got := CanonicalFilingArgs("mail_move", args)
+	var in struct {
+		MessageID string `json:"message_id"`
+	}
+	if err := json.Unmarshal(got, &in); err != nil {
+		t.Fatal(err)
+	}
+	if in.MessageID != "msg-1" {
+		t.Fatalf("canonical message_id = %q, want msg-1", in.MessageID)
+	}
+
+	labelArgs := json.RawMessage(`{"message_id":" msg-1 ","label_id":"10","action":"add"}`)
+	if err := LabelRefused(context.Background(), st, labelArgs); err != nil {
+		t.Fatalf("label guard refused a trimmed-equivalent id: %v", err)
+	}
+	got = CanonicalFilingArgs("mail_label", labelArgs)
+	if err := json.Unmarshal(got, &in); err != nil {
+		t.Fatal(err)
+	}
+	if in.MessageID != "msg-1" {
+		t.Fatalf("canonical label message_id = %q, want msg-1", in.MessageID)
+	}
+}
+
+func TestFilingCapFailsClosedOnCorruptOrDeletedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "http-filing.json")
+	now := time.Date(2027, 1, 1, 15, 0, 0, 0, time.Local)
+	clock := func() time.Time { return now }
+	prompt := func(context.Context, string, string) error { return nil }
+	notify := func(string) error { return nil }
+
+	cap := NewFilingCap(path, clock)
+	for i := 0; i < 300; i++ {
+		if err := cap.Authorize(context.Background(), prompt, notify); err != nil {
+			t.Fatalf("call %d: %v", i+1, err)
+		}
+		if err := cap.RecordSuccess("mail_move"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(path, []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := NewFilingCap(path, clock)
+	if err := corrupt.Authorize(context.Background(), prompt, notify); err == nil {
+		t.Fatal("corrupt counter file started a fresh day")
+	}
+
+	if err := os.WriteFile(path, []byte(`{"day":"2027-01-01","count":300,"allowance":300}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	deleted := NewFilingCap(path, clock)
+	if err := deleted.Authorize(context.Background(), prompt, notify); err == nil {
+		t.Fatal("deleted counter file started a fresh day after 300 successes")
+	}
+
+	path2 := filepath.Join(t.TempDir(), "http-filing.json")
+	denied := NewFilingCap(path2, clock)
+	deny := func(context.Context, string, string) error { return errFilingDenied }
+	for i := 0; i < 300; i++ {
+		if err := denied.Authorize(context.Background(), prompt, notify); err != nil {
+			t.Fatal(err)
+		}
+		if err := denied.RecordSuccess("mail_label"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := denied.Authorize(context.Background(), deny, notify); err == nil {
+		t.Fatal("deny should pause")
+	}
+	if err := os.WriteFile(path2, []byte("%%%"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewFilingCap(path2, clock).Authorize(context.Background(), prompt, notify); err == nil {
+		t.Fatal("corrupt file cleared a deny pause")
+	}
+	if err := os.Remove(path2); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewFilingCap(path2, clock).Authorize(context.Background(), prompt, notify); err == nil {
+		t.Fatal("deleted file cleared a deny pause")
+	}
+}
+
+func TestFilingCapConcurrentReserveAt299(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "http-filing.json")
+	now := time.Date(2027, 1, 1, 11, 0, 0, 0, time.Local)
+	cap := NewFilingCap(path, func() time.Time { return now })
+	var prompts int
+	var mu sync.Mutex
+	prompt := func(context.Context, string, string) error {
+		mu.Lock()
+		prompts++
+		mu.Unlock()
+		return errFilingDenied
+	}
+	notify := func(string) error { return nil }
+	okPrompt := func(context.Context, string, string) error { return nil }
+	for i := 0; i < 299; i++ {
+		if err := cap.Authorize(context.Background(), okPrompt, notify); err != nil {
+			t.Fatal(err)
+		}
+		if err := cap.RecordSuccess("mail_move"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	var succeeded atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := cap.Authorize(context.Background(), prompt, notify); err != nil {
+				return
+			}
+			if err := cap.RecordSuccess("mail_move"); err != nil {
+				t.Errorf("record: %v", err)
+				return
+			}
+			succeeded.Add(1)
+		}()
+	}
+	wg.Wait()
+	if succeeded.Load() != 1 {
+		t.Fatalf("concurrent successes = %d, want 1 (the 300th call)", succeeded.Load())
+	}
+	if prompts != 1 {
+		t.Fatalf("prompts = %d, want 1 at the threshold", prompts)
+	}
+	if cap.Count() != 300 {
+		t.Fatalf("count = %d, want 300", cap.Count())
+	}
+}
+
+func TestFilingCapDenySaveFailureKeepsPauseAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "http-filing.json")
+	now := time.Date(2027, 1, 1, 16, 0, 0, 0, time.Local)
+	clock := func() time.Time { return now }
+	okPrompt := func(context.Context, string, string) error { return nil }
+	notify := func(string) error { return nil }
+	cap := NewFilingCap(path, clock)
+	for i := 0; i < 300; i++ {
+		if err := cap.Authorize(context.Background(), okPrompt, notify); err != nil {
+			t.Fatal(err)
+		}
+		if err := cap.RecordSuccess("mail_move"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	deny := func(context.Context, string, string) error { return errFilingDenied }
+	if err := cap.Authorize(context.Background(), deny, notify); err == nil {
+		t.Fatal("deny should refuse")
+	}
+	if err := cap.Authorize(context.Background(), okPrompt, notify); err == nil {
+		t.Fatal("in-memory pause lost after save failure")
+	}
+	restarted := NewFilingCap(path, clock)
+	if err := restarted.Authorize(context.Background(), okPrompt, notify); err == nil {
+		t.Fatal("restart resumed remote filing after a failed pause save")
+	}
+}
+
+func TestRecordFilingAuditOmitsMirrorBodiesAndAddresses(t *testing.T) {
+	st := filingStore(t)
+	body := "secret body text"
+	if err := st.UpsertMessage(t.Context(), store.Message{
+		ID: "msg-1", ThreadID: "t", Folder: "inbox", Date: time.Unix(1, 0),
+		Subject: "Hello", FromAddress: "alice@example.com", FromName: "Alice",
+		ToJSON: `["bob@example.com"]`, BodyText: &body,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "audit.log")
+	res := &mcp.ToolResult{}
+	if err := RecordFilingAudit(path, st, "mail_move", json.RawMessage(`{"message_id":"msg-1","destination":"archive"}`), res); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := string(data)
+	for _, leak := range []string{"alice@example.com", "bob@example.com", "secret body text", "Hello", "Alice"} {
+		if strings.Contains(line, leak) {
+			t.Errorf("audit leaked %q: %s", leak, line)
+		}
+	}
+	if !strings.Contains(line, `"tool":"mail_move"`) || !strings.Contains(line, `"message_id":"msg-1"`) {
+		t.Fatalf("audit line = %s", line)
 	}
 }

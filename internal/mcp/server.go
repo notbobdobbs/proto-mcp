@@ -256,6 +256,9 @@ func (s *Server) UseFilingCap(before func(context.Context, string) error, after 
 	m.filingBefore = before
 	m.filingAfter = after
 }
+func (s *Server) UseFilingRelease(fn func(string)) {
+	s.ensureMiddleware().filingRelease = fn
+}
 func (s *Server) UseCRUDWindow(hit func() bool, grant func()) {
 	m := s.ensureMiddleware()
 	m.crudHit = hit

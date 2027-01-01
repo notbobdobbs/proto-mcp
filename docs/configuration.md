@@ -224,35 +224,50 @@ behavior, including a Touch ID prompt on each distinct call.
 If you add `mail_move` to `remote_tools`, a remote call may send a
 mirrored message to Inbox or Archive (the names `inbox` and `archive`
 in any case, or Proton IDs `0` and `6`) or to a user folder whose ID
-is in the local mirror. Trash, Spam, Sent, Drafts, All Mail, Outbox,
+is in the local mirror. Any purely numeric destination other than `0`
+and `6` is treated as a Proton system ID and refused, including `15`,
+`16`, `20`, `40`, and `99`. Trash, Spam, Sent, Drafts, All Mail, Outbox,
 Scheduled, Snoozed, Starred, and every other system folder are refused
 by name and by ID. The message must already be in the mirror; otherwise
 the call tells you to run `mail_sync` first. A message currently in
-Spam or Trash cannot be moved remotely.
+Spam or Trash cannot be moved remotely. The handler repeats that Spam,
+Trash, and destination check on the same mirror row immediately before
+the Proton call.
 
 If you add `mail_label`, a remote call may add or remove a user label
 whose ID is in the mirror, or the Starred system label (ID `10`, or
-the name `starred` in any case). Every other system label is refused.
-The same Spam, Trash, and mirror-missing refusals apply.
+the name `starred` in any case). Every other system label is refused,
+including any purely numeric ID other than `10`. The same Spam, Trash,
+and mirror-missing refusals apply, and the handler repeats them on the
+mirror row it is about to label.
 
 Remote `mail_move` and `mail_label` do not raise a Touch ID prompt on
 each call after those guards pass. The daemon keeps a daily count of
 successful remote move and label calls in
 `~/Library/Application Support/protonmcp/http-filing.json` (mode
-`0600`). The count resets at local midnight. `mail_mark_read` and
-`mail_mark_unread` do not add to it. When the count reaches 300, the
-next call posts a Mac notification and asks Touch ID: `Grok Bot has
-filed 300 messages today. Allow 300 more?` Approval raises the day's
-allowance by 300, and the same prompt repeats at 600, 900, and so on.
-A decline or timeout pauses remote move and label until local midnight;
-those calls then return an error that says so.
+`0600`), with a sibling `http-filing.json.created` marker. The first
+creation of that file starts the day at zero. After that, a missing,
+unreadable, or corrupt counter file refuses remote move and label; it
+does not start a fresh day, and it does not clear a pause. The count
+resets at local midnight. `mail_mark_read` and `mail_mark_unread` do
+not add to it. Each allowed call reserves a slot before the Proton
+request, so concurrent callers cannot pass the daily cap. When the
+count reaches 300, the next call posts a Mac notification and asks
+Touch ID: `Grok Bot has filed 300 messages today. Allow 300 more?`
+Approval raises the day's allowance by 300, and the same prompt
+repeats at 600, 900, and so on. A decline or timeout pauses remote
+move and label until local midnight; those calls then return an error
+that says so. If the pause cannot be saved, remote filing stays
+refused for the rest of the process and after a restart.
 
 If you add `labels_create`, `labels_update`, `folders_create`, or
 `folders_update`, each still requires Touch ID, but one approval opens
 a 5-minute window that covers any of those four calls, not only a
 repeat of the same arguments. Updates refuse unknown IDs and system
-IDs. `folders_create` accepts an empty `parent_id` or a user folder
-that is already in the mirror.
+IDs. `folders_create` and `folders_update` accept an empty `parent_id`
+or a user folder that is already in the mirror. `labels_create` and
+`labels_update` accept an empty `parent_id` or a user label that is
+already in the mirror.
 
 Every successful remote `mail_move`, `mail_label`, `labels_create`,
 `labels_update`, `folders_create`, and `folders_update` also appends a

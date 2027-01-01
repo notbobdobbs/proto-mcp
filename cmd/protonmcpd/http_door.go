@@ -64,15 +64,20 @@ func startHTTPDoor(ctx context.Context, rt *serve.Runtime) *httpmcp.Service {
 		return err
 	}
 	rt.MCPServer.UseFilingCap(filing.AuthorizeCall, func(tool string) {
-		_ = filing.RecordSuccess(tool)
+		if err := filing.RecordSuccess(tool); err != nil {
+			slog.Warn("remote filing counter persist failed", "err", err)
+		}
 	})
+	rt.MCPServer.UseFilingRelease(filing.Release)
 	window := httpmcp.NewCRUDWindow(nil)
 	rt.MCPServer.UseCRUDWindow(window.Hit, window.Grant)
 	rt.MCPServer.UseFilingFrom(func(tool string, args json.RawMessage) string {
 		return httpmcp.FilingSource(rt.Store, tool, args)
 	})
 	rt.MCPServer.UseFilingAudit(func(tool string, args json.RawMessage, result *mcp.ToolResult) {
-		_ = httpmcp.RecordFilingAudit(auditPath, rt.Store, tool, args, result)
+		if err := httpmcp.RecordFilingAudit(auditPath, rt.Store, tool, args, result); err != nil {
+			slog.Warn("remote filing audit write failed", "err", err)
+		}
 	})
 	rt.MCPServer.UseHTTPUnlock(func(ctx context.Context) error {
 		return svc.Clock.Gate(ctx, svc.UnlockHours(), func(ctx context.Context) error {

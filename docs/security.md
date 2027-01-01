@@ -271,19 +271,24 @@ The socket's peer checks stay; they simply do not apply to HTTP.
 - **Remote filing, when you add it, is narrower than local filing.**
   HTTP `tools/list` shows only the effective `remote_tools` list.
   `mail_move` may target Inbox, Archive, or a mirrored user folder.
-  System folders such as Trash, Spam, Sent, Drafts, and All Mail are
-  refused by name and by ID. `mail_label` may change mirrored user
-  labels or Starred. Messages in Spam or Trash, and message IDs that
-  are not in the mirror, are refused. After those checks, remote move
-  and label skip the per-call Touch ID prompt. A persistent daily
-  counter in `http-filing.json` (mode `0600`, local midnight reset)
-  asks Touch ID every 300 successful move-or-label calls, with a Mac
-  notification. Decline or timeout pauses those two tools until local
-  midnight. Label and folder create/update still require Touch ID;
-  one approval covers any of those four calls for 5 minutes, and
-  updates act only on mirrored user labels and folders. Each of those
-  remote writes appends tool, id, from, to, and timestamp to
-  `audit.log`, without bodies or addresses. Local stdio is unchanged.
+  Any other purely numeric destination is treated as a system ID and
+  refused. System folders such as Trash, Spam, Sent, Drafts, and All
+  Mail are refused by name and by ID. `mail_label` may change mirrored
+  user labels or Starred. Messages in Spam or Trash, and message IDs
+  that are not in the mirror, are refused. The handler repeats those
+  checks on the mirror row immediately before the Proton call. After
+  those checks, remote move and label skip the per-call Touch ID
+  prompt. A persistent daily counter in `http-filing.json` (mode
+  `0600`, local midnight reset) asks Touch ID every 300 reserved
+  move-or-label calls, with a Mac notification. A missing or corrupt
+  counter file after first creation fails closed. Decline or timeout
+  pauses those two tools until local midnight. Label and folder
+  create/update still require Touch ID; one approval covers any of
+  those four calls for 5 minutes, and updates act only on mirrored
+  user labels and folders. `parent_id` must be empty or a mirrored
+  user label or folder of the matching type. Each of those remote
+  writes appends tool, id, from, to, and timestamp to `audit.log`,
+  without bodies or addresses. Local stdio is unchanged.
 - **The off-site kill switch is the Tailscale admin console.** Disable
   Funnel, or disable this Mac's node. That cuts the network when you
   are not at the Mac. The daemon may still be listening on loopback.

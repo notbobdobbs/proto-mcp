@@ -316,6 +316,49 @@ func TestHTTPFilingAuditAppendsMove(t *testing.T) {
 	}
 }
 
+func TestStdioMailMoveStillRequiresApproval(t *testing.T) {
+	s, st, _, _ := testService(t)
+	seedInbox(t, st, "msg-1", "inbox")
+	helperOut := filepath.Join(t.TempDir(), "prompts")
+	helper := filepath.Join(t.TempDir(), "fake-touchid")
+	script := "#!/bin/sh\necho prompt >> '" + helperOut + "'\ncat >/dev/null\nexit 1\n"
+	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	broker, err := approval.New(helper, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.MCP.UseApproval(broker)
+	var ran int
+	s.MCP.Register(mcp.Tool{
+		Name:        "mail_move",
+		Description: "move",
+		InputSchema: []byte(`{"type":"object"}`),
+		Handler: func(mcp.Context, json.RawMessage) (*mcp.ToolResult, error) {
+			ran++
+			return mcp.StructuredResult(map[string]string{"ok": "yes"})
+		},
+	})
+	ctx := caller.WithCaller(context.Background(), caller.Caller{
+		Transport: caller.TransportUnix, PID: 42, UID: 501, Binary: "/synthetic/client",
+	})
+	conn := &mcp.Conn{}
+	init := s.MCP.Dispatch(ctx, conn, &mcp.Request{JSONRPC: "2.0", ID: json.RawMessage(`1`), Method: "initialize", Params: json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}`)})
+	if init.Error != nil {
+		t.Fatal(init.Error)
+	}
+	_ = s.MCP.Dispatch(ctx, conn, &mcp.Request{JSONRPC: "2.0", Method: "notifications/initialized"})
+	resp := s.MCP.Dispatch(ctx, conn, &mcp.Request{JSONRPC: "2.0", ID: json.RawMessage(`2`), Method: "tools/call", Params: json.RawMessage(`{"name":"mail_move","arguments":{"message_id":"msg-1","destination":"archive"}}`)})
+	raw, _ := json.Marshal(resp.Result)
+	if ran != 0 {
+		t.Fatalf("stdio mail_move ran without approval: %s", raw)
+	}
+	if _, err := os.Stat(helperOut); err != nil {
+		t.Fatal("stdio mail_move did not raise a Touch ID prompt")
+	}
+}
+
 func toolNamesFromList(t *testing.T, body []byte) []string {
 	t.Helper()
 	var resp struct {

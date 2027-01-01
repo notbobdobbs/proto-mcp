@@ -119,8 +119,9 @@ type Middleware struct {
 	// filingBefore runs after the guard for remote mail_move and
 	// mail_label. It may raise the daily-cap Touch ID prompt.
 	// A nil hook denies those HTTP tools.
-	filingBefore func(context.Context, string) error
-	filingAfter  func(string)
+	filingBefore  func(context.Context, string) error
+	filingAfter   func(string)
+	filingRelease func(string)
 	// crudHit / crudGrant implement the HTTP 5-minute window that
 	// covers any of the four label/folder create and update calls.
 	crudHit   func() bool
@@ -193,6 +194,7 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 		snapshot       any // Tool.PromptSnapshot state, passed to the handler
 		started        = time.Now()
 		filingFrom     string
+		filingReserved bool
 	)
 
 	// SECURITY D20 — a caller stashed on the context is
@@ -418,6 +420,7 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 			errMsg = err.Error()
 			return ErrorResult("%s", err.Error()), nil
 		}
+		filingReserved = true
 		// Guards and the daily counter have passed. Remote
 		// mail_move and mail_label skip the per-call Touch ID
 		// prompt; the daily cap is the remaining approval.
@@ -494,13 +497,17 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 	res, herr := t.Handler(Context{
 		Std: ctx,
 		Caller: CallerInfo{
-			PID:    callerInfo.PID,
-			UID:    callerInfo.UID,
-			Binary: callerInfo.Binary,
+			PID:       callerInfo.PID,
+			UID:       callerInfo.UID,
+			Binary:    callerInfo.Binary,
+			Transport: callerInfo.Transport,
 		},
 		Snapshot: snapshot,
 	}, args)
 	if herr != nil {
+		if filingReserved && m.filingRelease != nil {
+			m.filingRelease(t.Name)
+		}
 		var jr *Error
 		if errors.As(herr, &jr) {
 			outcome = audit.OutcomeError
@@ -513,6 +520,9 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 		return ErrorResult("%s failed: %v", t.Name, herr), nil
 	}
 	if res == nil {
+		if filingReserved && m.filingRelease != nil {
+			m.filingRelease(t.Name)
+		}
 		outcome = audit.OutcomeError
 		errMsg = "tool returned nil result with no error"
 		return nil, NewError(CodeInternalError,
@@ -521,6 +531,9 @@ func (m *Middleware) runTool(ctx context.Context, t Tool, args json.RawMessage, 
 	if res.IsError {
 		// #128: handlers report failures (a refused send, a failed
 		// SendDraft) as ErrorResult(...), nil. That is not a success.
+		if filingReserved && m.filingRelease != nil {
+			m.filingRelease(t.Name)
+		}
 		outcome = audit.OutcomeError
 		errMsg = firstText(res)
 		if errMsg == "" {
