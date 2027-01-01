@@ -22,7 +22,8 @@
 # in the mode-700 temp dir (-passout file:). security import can take
 # that passphrase only with -P. The value is a random throwaway, not
 # the login password. Same-user processes can see it briefly in argv;
-# the p12 and the password file are deleted when this script exits.
+# the key PEM, p12, and password file are overwritten and deleted when
+# this script exits, including on INT and TERM.
 #
 # The PKCS#12 import uses -x and -T /usr/bin/codesign, without -A.
 # On first use, macOS may ask once whether codesign can use the key:
@@ -63,12 +64,45 @@ if ! command -v security >/dev/null 2>&1; then
 fi
 
 workdir=""
+cleaned=0
+
+# Overwrite then unlink a secret file. macOS rm -P overwrites first.
+# Otherwise write zeros for the file length. Best-effort on APFS/SSD.
+shred_file() {
+	local f="$1"
+	local size
+	[ -f "${f}" ] || return 0
+	if rm -P "${f}" 2>/dev/null; then
+		return 0
+	fi
+	size="$(wc -c < "${f}" | tr -d '[:space:]')"
+	if [ -n "${size}" ] && [ "${size}" -gt 0 ] 2>/dev/null; then
+		dd if=/dev/zero of="${f}" bs=1 count="${size}" conv=notrunc >/dev/null 2>&1 || true
+	fi
+	rm -f "${f}"
+}
+
 cleanup() {
+	if [ "${cleaned}" -eq 1 ]; then
+		return 0
+	fi
+	cleaned=1
 	if [ -n "${workdir}" ]; then
+		shred_file "${workdir}/key.pem"
+		shred_file "${workdir}/identity.p12"
+		shred_file "${workdir}/p12.pass"
 		rm -rf "${workdir}"
 	fi
 }
+
+on_signal() {
+	cleanup
+	trap - EXIT INT TERM
+	exit 1
+}
+
 trap cleanup EXIT
+trap on_signal INT TERM
 
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/proto-mcp-local-sign.XXXXXX")"
 chmod 700 "${workdir}"

@@ -156,9 +156,11 @@ it.
   it with `-P`, so same-user processes can see that throwaway value
   briefly. The mode-600 passphrase file is also readable by same-user
   processes until the script exits; it is removed on every exit path.
-  It is not the login password, and the p12 is deleted when the setup
-  script exits. Release binaries still use Developer ID; this identity
-  is local only.
+  Before removal, the script overwrites the plaintext key PEM, the
+  p12, and the passphrase file. Overwriting is best-effort on APFS/SSD
+  copy-on-write. It is not the login password, and the p12 is deleted
+  when the setup script exits. Release binaries still use Developer ID;
+  this identity is local only.
 - **A local account already compromised.** Everything runs as your user.
   Malware already executing as you can read the Keychain (the login
   keychain is not sealed to this binary; see the item above), the

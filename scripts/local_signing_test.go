@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -157,6 +158,9 @@ case "$cmd" in
     exit 0
     ;;
   import)
+    if [ -n "${FAKE_IMPORT_SLEEP:-}" ]; then
+      sleep "$FAKE_IMPORT_SLEEP"
+    fi
     src="$1"
     base=$(basename "$src")
     cp "$src" "$capture/$base"
@@ -314,6 +318,66 @@ func TestCertScriptCreatesPairedIdentity(t *testing.T) {
 	}
 	if len(leftovers) != 0 {
 		t.Fatalf("temp dir not cleaned: %v", leftovers)
+	}
+}
+
+func TestCertScriptCleansUpOnSignal(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			fakeBin := t.TempDir()
+			logFile := filepath.Join(t.TempDir(), "security.log")
+			capture := t.TempDir()
+			fixtures := t.TempDir()
+			state := filepath.Join(t.TempDir(), "state")
+			installFakes(t, fakeBin, logFile, capture, fixtures)
+			tmpRoot := t.TempDir()
+			env := append(fakePathEnv(t, fakeBin),
+				"FAKE_SECURITY_LOG="+logFile,
+				"FAKE_SECURITY_CAPTURE="+capture,
+				"FAKE_CERT_FIXTURES="+fixtures,
+				"FAKE_STATE_FILE="+state,
+				"FAKE_KC_STATE=empty",
+				"FAKE_IMPORT_SLEEP=30",
+				"TMPDIR="+tmpRoot,
+			)
+			root := repoRoot(t)
+			cmd := exec.Command("bash", filepath.Join(root, "scripts", "make-local-signing-cert.sh"))
+			cmd.Dir = root
+			cmd.Env = env
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(15 * time.Second)
+			for {
+				ready := false
+				if logBytes, err := os.ReadFile(logFile); err == nil && strings.Contains(string(logBytes), "import ") {
+					ready = true
+				}
+				if ready {
+					break
+				}
+				if time.Now().After(deadline) {
+					_ = cmd.Process.Kill()
+					t.Fatal("script did not reach PKCS#12 import before the signal")
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			if err := syscall.Kill(-cmd.Process.Pid, sig); err != nil {
+				t.Fatal(err)
+			}
+			err := cmd.Wait()
+			if err == nil {
+				t.Fatalf("%s must exit non-zero", sig)
+			}
+			leftovers, err := os.ReadDir(tmpRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(leftovers) != 0 {
+				t.Fatalf("%s left temp files behind: %v", sig, leftovers)
+			}
+		})
 	}
 }
 
@@ -529,6 +593,8 @@ func TestCertScriptSourceHygiene(t *testing.T) {
 		"SHA-1",
 		"--verify",
 		"umask 077",
+		"INT",
+		"TERM",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("cert script missing %q", want)
@@ -573,6 +639,9 @@ func TestSignLocalMissingIdentityWarnsAndSucceeds(t *testing.T) {
 	text := string(out)
 	if !strings.Contains(text, "scripts/make-local-signing-cert.sh") {
 		t.Fatalf("warning must point at the cert script, got:\n%s", text)
+	}
+	if !strings.Contains(text, "Do not click Always Allow for an unsigned build; each rebuild would ask again.") {
+		t.Fatalf("warning must tell the owner not to Always Allow an unsigned build, got:\n%s", text)
 	}
 }
 
@@ -770,6 +839,9 @@ func TestDocsCoverLocalSigning(t *testing.T) {
 	}
 	if !strings.Contains(s, "mode-600") && !strings.Contains(s, "0600") && !strings.Contains(s, "mode 600") {
 		t.Error("security.md must note the mode-600 passphrase file is readable by same-user processes until exit")
+	}
+	if !strings.Contains(strings.ToLower(s), "best-effort") || !strings.Contains(s, "APFS") {
+		t.Error("security.md must note that overwriting key material is best-effort on APFS/SSD copy-on-write")
 	}
 	if strings.Contains(string(setup), "build all 4 binaries unsigned") {
 		t.Error("signing-setup.md still says make all builds unsigned")

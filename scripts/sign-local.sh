@@ -25,6 +25,7 @@ warn_missing() {
 	echo "warning: code-signing identity \"${IDENTITY}\" was not found." >&2
 	echo "  This build is unsigned (or only ad-hoc signed), so Keychain may" >&2
 	echo "  treat the next rebuild as a new program and ask for your login password." >&2
+	echo "  Do not click Always Allow for an unsigned build; each rebuild would ask again." >&2
 	echo "  Create the identity once with: scripts/make-local-signing-cert.sh" >&2
 }
 
